@@ -1,6 +1,6 @@
-﻿addon.name    = 'LuvlyGrinder'
+addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.3'
+addon.version = '0.3.1'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -22,6 +22,7 @@ local defaults = T{
     use_mp      = true,                -- also rest on MP%
     mp_start    = 25,
     mp_stop     = 80,
+    stand_delay = 2,                   -- seconds to wait after standing up before moving
     pull_wait   = 8,                   -- seconds to wait for the pull to take before retrying
     max_pulls   = 3,                   -- give up on a mob after this many failed pulls
     ws_on       = false,
@@ -40,7 +41,7 @@ local mobs     = {}       -- grouped scan results for the UI
 local blacklist = {}      -- [index] = os.clock() expiry
 local anchor   = nil      -- { x, z, zone } -- not saved (it's per-spot, per-zone)
 
-local state    = 'idle'   -- idle | rest | approach | pull | fight
+local state    = 'idle'   -- idle | rest | stand | approach | pull | fight
 local tgt      = nil      -- current target index
 local t_state  = 0
 local pulls    = 0
@@ -213,11 +214,24 @@ local function tick()
         local done = hpp >= cfg.rest_stop and (not cfg.use_mp or mpp >= cfg.mp_stop)
         if done then
             if mystat == 33 then cmd('/heal off') end
-            set_state('idle')
+            set_state('stand')                 -- give the stand-up animation time to finish
         elseif mystat == 1 then
             set_state('idle')                  -- something hit us; go deal with it
         elseif mystat ~= 33 and now - t_state > 2 then
             cmd('/heal on'); t_state = now
+        end
+        return
+    end
+
+    -- Standing up: wait for the status to clear, then a short delay, before moving.
+    -- (Moving mid stand-up cancels auto-run, which is what caused 'follow cancelled'.)
+    if state == 'stand' then
+        if mystat == 1 then
+            set_state('idle')                  -- something attacked us while standing
+        elseif mystat == 33 then
+            if now - t_state > 3 then cmd('/heal off'); t_state = now end
+        elseif now - t_state >= cfg.stand_delay then
+            set_state('idle')
         end
         return
     end
@@ -260,6 +274,13 @@ local function tick()
         return
     end
     local d = dist(tgt)
+
+    -- Never move/pull/attack while still resting: stand up first.
+    if mystat == 33 then
+        if now - last_attack > 2 then cmd('/heal off'); last_attack = now end
+        stop_move()
+        return
+    end
 
     if state == 'approach' then
         if need_rest and claim == 'free' then      -- HP/MP dipped before we pulled: back off and rest
@@ -380,6 +401,7 @@ local function draw_ui()
         if imgui.CollapsingHeader('3. Resting') then
             slider('Rest below HP%', 'rest_start', 5, 95)
             slider('Rest until HP%', 'rest_stop', 10, 100)
+            slider('Wait after standing (sec)', 'stand_delay', 0, 5)
             if check('Also rest on MP', 'use_mp') then
                 slider('Rest below MP%', 'mp_start', 0, 95)
                 slider('Rest until MP%', 'mp_stop', 10, 100)
