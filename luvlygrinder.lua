@@ -1,6 +1,6 @@
 ﻿addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.2'
+addon.version = '0.3'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -13,9 +13,10 @@ local settings = require('settings')
 --------------------------------------------------------------------------------
 local defaults = T{
     scan_radius = 30,                  -- only list/hunt mobs this close (yalms)
-    pull_range  = 17,                  -- stop and cast the pull spell at this distance
+    pull_mode   = 3,                   -- 1 = spell/ability, 2 = ranged attack, 3 = melee (just run up)
+    pull_range  = 17,                  -- modes 1/2: stop and pull from this distance
     melee_range = 3.5,                 -- close to this distance once engaged
-    pull_cmd    = '/ma "Stone" <t>',   -- anything you like: /ma, /ja, /ra ...
+    pull_cmd    = '/ma "Stone" <t>',   -- mode 1: anything you like (/ma, /ja ...)
     rest_start  = 55,                  -- don't start a fight below this HP%
     rest_stop   = 90,                  -- stop resting at this HP%
     use_mp      = true,                -- also rest on MP%
@@ -238,7 +239,10 @@ local function tick()
             cmd('/heal on'); set_state('rest'); return
         end
         tgt = t
-        if tgt then pulls = 0; set_state('approach') end
+        if tgt then
+            pulls = 0
+            if cfg.pull_mode == 3 then face_next = 0; set_state('fight') else set_state('approach') end
+        end
         return
     end
 
@@ -264,7 +268,7 @@ local function tick()
         if d <= cfg.pull_range then
             if following then stop_move(); return end   -- let the run actually stop before casting
             set_target(tgt)
-            cmd(cfg.pull_cmd)
+            cmd(cfg.pull_mode == 2 and '/ra <t>' or cfg.pull_cmd)
             pulls = pulls + 1
             set_state('pull')
         else
@@ -280,7 +284,11 @@ local function tick()
         end
 
     elseif state == 'fight' then
-        if mystat ~= 1 and now - last_attack > 2 then
+        if claim == 'free' and mystat ~= 1 and need_rest then   -- melee mode: HP dipped on the way in
+            stop_move(); tgt = nil; set_state('idle'); return
+        end
+        -- Melee mode: run up first, then engage (don't engage from across the room).
+        if mystat ~= 1 and now - last_attack > 2 and (cfg.pull_mode ~= 3 or d <= cfg.melee_range + 2) then
             set_target(tgt)
             cmd('/attack <t>')
             last_attack = now
@@ -327,6 +335,12 @@ local function textbox(label, key)
     if imgui.InputText(label, v, 128) then cfg[key] = v[1]; mark_dirty() end
 end
 
+local PULL_MODES = {
+    { 'Spell / ability', 'Pull from range with a spell or ability' },
+    { 'Ranged attack',   'Pull with /ra (needs ranged weapon + ammo)' },
+    { 'Melee (run up)',  'No pull: run up and attack. Works for any class' },
+}
+
 local function draw_ui()
     if not ui_open[1] then return end
     imgui.SetNextWindowSize({ 420, 0 }, ImGuiCond_FirstUseEver)
@@ -336,45 +350,60 @@ local function draw_ui()
             if en[1] then running = true else stop_all() end
         end
         imgui.SameLine(); imgui.Text('State: ' .. state)
-        imgui.Separator()
-
-        imgui.Text('Nearby monsters (tick to hunt)')
-        if #mobs == 0 then imgui.TextDisabled('none in range') end
-        for _, m in ipairs(mobs) do
-            local c = { cfg.selected[m.name] == true }
-            local label = string.format('%s  x%d  (nearest %.1fy)###mob_%s', m.name, m.count, m.nearest, m.name)
-            if imgui.Checkbox(label, c) then cfg.selected[m.name] = c[1] or nil; mark_dirty() end
+        if tgt and alive(tgt) then
+            imgui.Text(string.format('Target: %s (%.1fy)', mm():GetEntity():GetName(tgt), dist(tgt)))
         end
-        imgui.Separator()
 
-        slider('Scan radius', 'scan_radius', 5, 50)
-        slider('Pull range', 'pull_range', 5, 20)
-        textbox('Pull command', 'pull_cmd')
-        imgui.Separator()
-
-        slider('Rest below HP%', 'rest_start', 5, 95)
-        slider('Rest until HP%', 'rest_stop', 10, 100)
-        if check('Also rest on MP', 'use_mp') then
-            slider('Rest below MP%', 'mp_start', 0, 95)
-            slider('Rest until MP%', 'mp_stop', 10, 100)
+        if imgui.CollapsingHeader('1. Pick monsters', ImGuiTreeNodeFlags_DefaultOpen) then
+            imgui.TextDisabled('Tick the ones to hunt')
+            if #mobs == 0 then imgui.TextDisabled('none in range') end
+            for _, m in ipairs(mobs) do
+                local c = { cfg.selected[m.name] == true }
+                local label = string.format('%s  x%d  (nearest %.1fy)###mob_%s', m.name, m.count, m.nearest, m.name)
+                if imgui.Checkbox(label, c) then cfg.selected[m.name] = c[1] or nil; mark_dirty() end
+            end
+            slider('Scan radius', 'scan_radius', 5, 50)
         end
-        imgui.Separator()
 
-        if check('Use weapon skill', 'ws_on') then
-            textbox('WS command', 'ws_cmd')
-            slider('WS at TP', 'ws_tp', 1000, 3000)
-            slider('Skip WS if mob HP% below', 'ws_min_hp', 0, 90)
+        if imgui.CollapsingHeader('2. How to pull', ImGuiTreeNodeFlags_DefaultOpen) then
+            if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
+                for i, m in ipairs(PULL_MODES) do
+                    if imgui.Selectable(m[1], cfg.pull_mode == i) then cfg.pull_mode = i; mark_dirty() end
+                end
+                imgui.EndCombo()
+            end
+            imgui.TextDisabled(PULL_MODES[cfg.pull_mode][2])
+            if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
+            if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
         end
-        imgui.Separator()
 
-        if check('Stay near a spot', 'leash_on') then
-            slider('Radius from anchor', 'leash_radius', 5, 60)
-            if imgui.Button('Set anchor here') then set_anchor() end
-            imgui.SameLine()
-            if anchor and anchor.zone == my_zone() then
-                imgui.Text(string.format('anchor: %.0f, %.0f', anchor.x, anchor.z))
-            else
-                imgui.TextDisabled('no anchor set (limit is ignored)')
+        if imgui.CollapsingHeader('3. Resting') then
+            slider('Rest below HP%', 'rest_start', 5, 95)
+            slider('Rest until HP%', 'rest_stop', 10, 100)
+            if check('Also rest on MP', 'use_mp') then
+                slider('Rest below MP%', 'mp_start', 0, 95)
+                slider('Rest until MP%', 'mp_stop', 10, 100)
+            end
+        end
+
+        if imgui.CollapsingHeader('4. Weapon skill') then
+            if check('Use weapon skill', 'ws_on') then
+                textbox('WS command', 'ws_cmd')
+                slider('WS at TP', 'ws_tp', 1000, 3000)
+                slider('Skip WS if mob HP% below', 'ws_min_hp', 0, 90)
+            end
+        end
+
+        if imgui.CollapsingHeader('5. Stay near a spot') then
+            if check('Only hunt near an anchor', 'leash_on') then
+                slider('Radius from anchor', 'leash_radius', 5, 60)
+                if imgui.Button('Set anchor here') then set_anchor() end
+                imgui.SameLine()
+                if anchor and anchor.zone == my_zone() then
+                    imgui.Text(string.format('anchor: %.0f, %.0f', anchor.x, anchor.z))
+                else
+                    imgui.TextDisabled('no anchor set (limit ignored)')
+                end
             end
         end
     end
