@@ -1,4 +1,4 @@
-# LuvlyGrinder v0.4.1
+# LuvlyGrinder v0.5
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -27,6 +27,7 @@ To stop, untick **Enabled**.
 | `/lg start` | Turn the bot on |
 | `/lg stop` | Turn the bot off |
 | `/lg anchor` | Set the home-spot anchor at your position |
+| `/lg calibrate` | Re-detect how the bot walks back to the anchor |
 
 ## What the bot does
 
@@ -57,4 +58,5 @@ All settings save automatically for each character. Enabled does not save (the b
 
 - Start with a pull range a little under your spell's range, because the bot checks distance four times a second.
 - Don't touch the movement keys while it runs, as manual movement cancels auto-run.
+- The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
