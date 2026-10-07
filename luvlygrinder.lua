@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.4.1'
+addon.version = '0.5'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -33,7 +33,9 @@ local defaults = T{
     leash_radius = 25,                 -- hunt radius around the anchor
     anchor_x    = 0,
     anchor_z    = 0,
+    anchor_y    = 0,
     anchor_zone = 0,                   -- 0 = no anchor set
+    move_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
     selected    = T{},                 -- [mobName] = true
 }
 local cfg = settings.load(defaults)
@@ -43,10 +45,9 @@ local ui_open  = { true }
 local mobs     = {}       -- grouped scan results for the UI
 local blacklist = {}      -- [index] = os.clock() expiry
 local anchor   = nil      -- { x, z, zone } (loaded from settings below)
-if cfg.anchor_zone ~= 0 then anchor = { x = cfg.anchor_x, z = cfg.anchor_z, zone = cfg.anchor_zone } end
+if cfg.anchor_zone ~= 0 then anchor = { x = cfg.anchor_x, y = cfg.anchor_y, z = cfg.anchor_z, zone = cfg.anchor_zone } end
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
-local ret = { d = nil, t = 0, flips = 0 }
-local yaw_sign = -1       -- steering direction; self-corrects while running back
+local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1 }
 local ANCHOR_TOL = 5      -- 'close enough' to the anchor, in yalms (rough is fine)
 
 local state    = 'idle'   -- idle | return | rest | stand | approach | pull | fight
@@ -152,8 +153,8 @@ local function set_anchor()
     local ent = mm():GetEntity()
     local me = my_index()
     if me == 0 then return end
-    anchor = { x = ent:GetLocalPositionX(me), z = ent:GetLocalPositionZ(me), zone = my_zone() }
-    cfg.anchor_x, cfg.anchor_z, cfg.anchor_zone = anchor.x, anchor.z, anchor.zone
+    anchor = { x = ent:GetLocalPositionX(me), y = ent:GetLocalPositionY(me), z = ent:GetLocalPositionZ(me), zone = my_zone() }
+    cfg.anchor_x, cfg.anchor_y, cfg.anchor_z, cfg.anchor_zone = anchor.x, anchor.y, anchor.z, anchor.zone
     anchor_giveup = 0
     mark_dirty()
 end
@@ -166,14 +167,59 @@ local function anchor_dist(i)
     return math.sqrt(dx * dx + dz * dz)
 end
 
--- Run toward a map point: turn to face it, then auto-run forward (no follow target).
+-- Walking to a map point -------------------------------------------------------------
+-- The game only auto-follows *entities*, so heading to a point takes some trickery, and
+-- which trick works depends on the client. The bot tries these "methods" in order the
+-- first time it needs to go home, watches whether the distance to the anchor shrinks,
+-- and remembers the first one that works (cfg.move_method; `/lg calibrate` resets it).
+--   1     write the auto-follow delta vector toward the anchor, auto-run
+--   2..9  turn to face the anchor (8 yaw conventions), auto-run forward
+--   10    follow a fixed NPC standing near the anchor (uses the proven follow path)
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
+local YAW = { {-1, 0}, {1, 0}, {-1, math.pi / 2}, {1, math.pi / 2},
+              {-1, -math.pi / 2}, {1, -math.pi / 2}, {-1, math.pi}, {1, math.pi} }
+local LAST_RUNG = 10
 
-local function run_to_point(x, z)
-    local ent, af, me = mm():GetEntity(), mm():GetAutoFollow(), my_index()
-    if af == nil or me == 0 then return false end
-    local dx, dz = x - ent:GetLocalPositionX(me), z - ent:GetLocalPositionZ(me)
-    local ok = pcall(function() ent:SetLocalPositionYaw(me, yaw_sign * atan2(dz, dx)) end)
+local function find_landmark()
+    local ent, best, bd = mm():GetEntity(), nil, nil
+    for i = 1, 0x3FF do
+        local f = ent:GetSpawnFlags(i)
+        if bit.band(f, 0x2) ~= 0 and bit.band(f, 0x10) == 0 then
+            local n = ent:GetName(i)
+            local ok, rf = pcall(function() return ent:GetRenderFlags0(i) end)
+            local visible = not (ok and type(rf) == 'number' and bit.band(rf, 0x200) == 0)
+            if n and n ~= '' and visible then
+                local d = anchor_dist(i)
+                if d and d <= 20 and (not bd or d < bd) then best, bd = i, d end
+            end
+        end
+    end
+    return best
+end
+
+-- Drive toward the anchor with the given method; false if that method can't be used.
+local function drive_to_anchor(rung, me)
+    local ent, af = mm():GetEntity(), mm():GetAutoFollow()
+    if af == nil then return false end
+
+    if rung == LAST_RUNG then
+        if not ret.lm then ret.lm = find_landmark() end
+        if not ret.lm then return false end
+        return move_to(ret.lm)
+    end
+
+    local dx = anchor.x - ent:GetLocalPositionX(me)
+    local dy = (anchor.y or 0) - ent:GetLocalPositionY(me)
+    local dz = anchor.z - ent:GetLocalPositionZ(me)
+    local ok
+    if rung == 1 then
+        ok = pcall(function()
+            af:SetFollowDeltaX(dx); af:SetFollowDeltaY(dy); af:SetFollowDeltaZ(dz)
+        end)
+    else
+        local v = YAW[rung - 1]
+        ok = pcall(function() ent:SetLocalPositionYaw(me, v[1] * atan2(dz, dx) + v[2]) end)
+    end
     if not ok then return false end
 
     if following then   -- resync if the game cancelled auto-run
@@ -322,22 +368,44 @@ local function tick()
         if c == 'ours' or pick_target(on_the_way_filter(me)) then stop_move(); set_state('idle'); return end
         local ad = anchor_dist(me)
         if ad <= ANCHOR_TOL then stop_move(); set_state('idle'); return end
-        if now - t_state > 60 then giveup("Couldn't reach the anchor."); return end
+        if now - t_state > 90 then giveup("Couldn't reach the anchor."); return end
 
-        -- Making progress? If not, try steering the other way; give up after a few tries.
+        local calibrating = cfg.move_method == 0
+        local function next_rung()
+            stop_move()
+            ret.rung, ret.good, ret.d, ret.t, ret.lm = ret.rung + 1, 0, nil, now, nil
+            return ret.rung > LAST_RUNG
+        end
+
+        -- Is the distance to the anchor actually shrinking?
         if ret.d == nil then
             ret.d, ret.t = ad, now
         elseif now - ret.t >= 1.5 then
             if ad < ret.d - 0.8 then
-                ret.flips = 0
+                ret.fails = 0
+                ret.good = ret.good + 1
+                if calibrating and ret.good >= 2 then
+                    cfg.move_method = ret.rung
+                    mark_dirty()
+                    say('Found a way home (method ' .. ret.rung .. '); remembered.')
+                end
+            elseif calibrating then
+                if next_rung() then giveup("None of the ways to walk home worked."); return end
             else
-                ret.flips = ret.flips + 1
-                if ret.flips >= 3 then giveup("Can't get back to the anchor (blocked?)."); return end
-                yaw_sign = -yaw_sign
+                ret.fails = ret.fails + 1
+                if ret.fails >= 3 then giveup("Can't get back to the anchor (blocked?)."); return end
             end
             ret.d, ret.t = ad, now
         end
-        if not run_to_point(anchor.x, anchor.z) then giveup("Can't steer to the anchor on this client.") end
+
+        local rung = calibrating and ret.rung or cfg.move_method
+        if not drive_to_anchor(rung, me) then
+            if calibrating then
+                if next_rung() then giveup("None of the ways to walk home worked."); return end
+            else
+                giveup("That way of walking home stopped working (try /lg calibrate).")
+            end
+        end
         return
     end
 
@@ -345,13 +413,19 @@ local function tick()
 
     -- Idle: rest or choose a target ----------------------------------------------
     if state == 'idle' then
+        stop_move()                            -- never carry auto-run into the idle decision
         local t, tclaim = pick_target()
         if tclaim ~= 'ours' and anchor_active() and anchor_dist(me) > ANCHOR_TOL then
             local bt, bclaim = pick_target(on_the_way_filter(me))
             if bt then
                 t, tclaim = bt, bclaim         -- a target on the way home: take it first
             else
-                ret = { d = nil, t = now, flips = 0 }
+                -- still flagged as engaged right after a kill: disengage first
+                if mystat == 1 then
+                    if now - last_attack > 1 then cmd('/attack off'); last_attack = now end
+                    return
+                end
+                ret = { d = nil, t = now, fails = 0, good = 0, rung = 1 }
                 set_state('return')            -- nothing en route: head home, then hunt around the anchor
                 return
             end
@@ -540,6 +614,8 @@ local function draw_ui()
                 slider('Hunt radius around anchor', 'leash_radius', 5, 60)
                 if imgui.Button('Set anchor here') then set_anchor() end
                 imgui.SameLine()
+                if imgui.Button('Re-detect walking') then cfg.move_method = 0; mark_dirty() end
+                imgui.SameLine()
                 if anchor and anchor.zone == my_zone() then
                     local me = my_index()
                     imgui.Text(string.format('%.0fy away', me ~= 0 and anchor_dist(me) or 0))
@@ -589,6 +665,9 @@ ashita.events.register('command', 'lg_command', function(e)
         stop_all()
     elseif sub == 'anchor' then
         set_anchor()
+    elseif sub == 'calibrate' then
+        cfg.move_method = 0; mark_dirty()
+        say('Will re-detect how to walk home next time.')
     else
         ui_open[1] = not ui_open[1]
     end
