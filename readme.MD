@@ -1,4 +1,4 @@
-# LuvlyGrinder v0.3
+# LuvlyGrinder v0.4.1
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -26,7 +26,7 @@ To stop, untick **Enabled**.
 | `/lg` | Show or hide the window |
 | `/lg start` | Turn the bot on |
 | `/lg stop` | Turn the bot off |
-| `/lg anchor` | Set the "stay near" anchor at your position |
+| `/lg anchor` | Set the home-spot anchor at your position |
 
 ## What the bot does
 
@@ -38,7 +38,7 @@ Scan, then run to pull range (or straight up to the monster in Melee mode), stop
 
 ## Settings
 
-All settings save automatically for each character. Enabled and the anchor do not save.
+All settings save automatically for each character. Enabled does not save (the bot always starts off).
 
 - **Scan radius**: how far away to look for monsters.
 - **Pull range**: distance to stop and cast the pull.
@@ -51,10 +51,10 @@ All settings save automatically for each character. Enabled and the anchor do no
 - **Rest until HP%**: stop resting at this.
 - **Also rest on MP**: the same idea for MP.
 - **Use weapon skill**: set the WS command, the TP to fire at, and a minimum mob HP% so it doesn't waste TP on a nearly dead mob.
-- **Stay near a spot**: stand where you want to hunt, press **Set anchor here**, and set a radius. The bot only picks monsters inside that circle.
+- **Home spot (anchor)**: stand where you want to hunt, tick the option and press **Set anchor here**. After each kill the bot runs back to that spot (roughly, within about 5 yalms) and then hunts only the monsters inside your radius around it. It won't run past a monster that's on the way home. It hunts that one first.
 
 ## Tips
 
 - Start with a pull range a little under your spell's range, because the bot checks distance four times a second.
 - Don't touch the movement keys while it runs, as manual movement cancels auto-run.
-- Stay-near only filters targets, it doesn't walk you back to the anchor.
+- If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
