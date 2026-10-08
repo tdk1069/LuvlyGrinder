@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.5'
+addon.version = '0.6'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -31,11 +31,10 @@ local defaults = T{
     ws_min_hp   = 10,                  -- ...but not if the mob is already below this HP%
     leash_on    = false,
     leash_radius = 25,                 -- hunt radius around the anchor
-    anchor_x    = 0,
-    anchor_z    = 0,
-    anchor_y    = 0,
-    anchor_zone = 0,                   -- 0 = no anchor set
-    move_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
+    home_x      = 0,
+    home_b      = 0,                   -- second ground axis (see hpos)
+    home_zone   = 0,                   -- 0 = no anchor set
+    walk_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
     selected    = T{},                 -- [mobName] = true
 }
 local cfg = settings.load(defaults)
@@ -45,9 +44,10 @@ local ui_open  = { true }
 local mobs     = {}       -- grouped scan results for the UI
 local blacklist = {}      -- [index] = os.clock() expiry
 local anchor   = nil      -- { x, z, zone } (loaded from settings below)
-if cfg.anchor_zone ~= 0 then anchor = { x = cfg.anchor_x, y = cfg.anchor_y, z = cfg.anchor_z, zone = cfg.anchor_zone } end
+if cfg.home_zone ~= 0 then anchor = { x = cfg.home_x, z = cfg.home_b, zone = cfg.home_zone } end
+local ground_b = nil      -- second ground axis: 'Y' | 'Z' (detected, see detect_axes)
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
-local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1 }
+local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
 local ANCHOR_TOL = 5      -- 'close enough' to the anchor, in yalms (rough is fine)
 
 local state    = 'idle'   -- idle | return | rest | stand | approach | pull | fight
@@ -120,7 +120,7 @@ local function party_ids()
     local ids, pty = {}, mm():GetParty()
     for j = 0, 17 do
         if pty:GetMemberIsActive(j) == 1 then
-            ids[bit.band(pty:GetMemberServerId(j), 0xFFFFFF)] = true
+            ids[bit.band(pty:GetMemberServerId(j), 0xFFFF)] = true
         end
     end
     return ids
@@ -128,9 +128,10 @@ end
 
 -- returns: 'free' | 'ours' | 'theirs'
 local function claim_of(i, ids)
-    local c = mm():GetEntity():GetClaimStatus(i)
-    if c == 0 then return 'free' end
-    return ids[bit.band(c, 0xFFFFFF)] and 'ours' or 'theirs'
+    -- Low word = claimer's server id, high word = a 0/1 flag (per the Ashita SDK).
+    local low = bit.band(mm():GetEntity():GetClaimStatus(i), 0xFFFF)
+    if low == 0 then return 'free' end
+    return ids[low] and 'ours' or 'theirs'
 end
 
 local function alive(i)
@@ -146,15 +147,61 @@ local function my_zone()  return mm():GetParty():GetMemberZone(0) end
 local function my_index() return mm():GetParty():GetMemberTargetIndex(0) end
 
 local function anchor_active()
-    return cfg.leash_on and anchor ~= nil and anchor.zone == my_zone() and os.clock() >= anchor_giveup
+    return cfg.leash_on and anchor ~= nil and ground_b ~= nil and anchor.zone == my_zone() and os.clock() >= anchor_giveup
+end
+
+-- Ground position. Ashita's entity position is stored X, Z, Y: X and Y are the ground
+-- axes and Z is height in the game's own convention. Rather than trust that, the bot
+-- checks it against the game's own distance-to-player numbers and uses whichever of
+-- (X,Y) or (X,Z) matches. `ground_b` is the name of the second ground axis.
+
+local function get_b(i)
+    local ent = mm():GetEntity()
+    if ground_b == 'Z' then return ent:GetLocalPositionZ(i) end
+    return ent:GetLocalPositionY(i)
+end
+
+local function hpos(i)
+    return mm():GetEntity():GetLocalPositionX(i), get_b(i)
+end
+
+local function detect_axes()
+    if ground_b then return end
+    local ent, me = mm():GetEntity(), my_index()
+    if me == 0 then return end
+    local mx, my_, mz = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me), ent:GetLocalPositionZ(me)
+    local errY, errZ, n = 0, 0, 0
+    for i = 1, 0x3FF do
+        if i ~= me and n < 15 then
+            local nm = ent:GetName(i)
+            local r = math.sqrt(ent:GetDistance(i))
+            if nm and nm ~= '' and r > 2 and r < 45 then
+                local dx = ent:GetLocalPositionX(i) - mx
+                local dy = ent:GetLocalPositionY(i) - my_
+                local dz = ent:GetLocalPositionZ(i) - mz
+                errY = errY + math.abs(math.sqrt(dx * dx + dy * dy) - r)
+                errZ = errZ + math.abs(math.sqrt(dx * dx + dz * dz) - r)
+                n = n + 1
+            end
+        end
+    end
+    if n >= 3 then
+        ground_b = (errZ < errY) and 'Z' or 'Y'
+        say(string.format('Ground axes: X + %s (checked %d entities).', ground_b, n))
+    end
 end
 
 local function set_anchor()
-    local ent = mm():GetEntity()
     local me = my_index()
     if me == 0 then return end
-    anchor = { x = ent:GetLocalPositionX(me), y = ent:GetLocalPositionY(me), z = ent:GetLocalPositionZ(me), zone = my_zone() }
-    cfg.anchor_x, cfg.anchor_y, cfg.anchor_z, cfg.anchor_zone = anchor.x, anchor.y, anchor.z, anchor.zone
+    detect_axes()
+    if not ground_b then
+        say("Can't tell the map axes yet (need a few NPCs/monsters in view). Try again in a moment.")
+        return
+    end
+    local x, b = hpos(me)
+    anchor = { x = x, z = b, zone = my_zone() }
+    cfg.home_x, cfg.home_b, cfg.home_zone = x, b, anchor.zone
     anchor_giveup = 0
     mark_dirty()
 end
@@ -162,23 +209,25 @@ end
 -- Distance (flat, yalms) from the anchor to an entity.
 local function anchor_dist(i)
     if not anchor then return nil end
-    local ent = mm():GetEntity()
-    local dx, dz = ent:GetLocalPositionX(i) - anchor.x, ent:GetLocalPositionZ(i) - anchor.z
+    local x, b = hpos(i)
+    local dx, dz = x - anchor.x, b - anchor.z
     return math.sqrt(dx * dx + dz * dz)
 end
 
 -- Walking to a map point -------------------------------------------------------------
--- The game only auto-follows *entities*, so heading to a point takes some trickery, and
--- which trick works depends on the client. The bot tries these "methods" in order the
--- first time it needs to go home, watches whether the distance to the anchor shrinks,
--- and remembers the first one that works (cfg.move_method; `/lg calibrate` resets it).
---   1     write the auto-follow delta vector toward the anchor, auto-run
---   2..9  turn to face the anchor (8 yaw conventions), auto-run forward
---   10    follow a fixed NPC standing near the anchor (uses the proven follow path)
+-- The game only auto-follows *entities*, but per the Ashita SDK the auto-follow struct
+-- also allows "auto-running in a direction" (a delta vector + the auto-run flag, with no
+-- follow target). The bot tries these "methods" in order the first time it needs to go
+-- home, watches whether the distance to the anchor shrinks, and remembers the first one
+-- that works (cfg.walk_method; `/lg calibrate` resets it).
+--   1     direction vector -> follow delta fields (same axis layout as entities)
+--   2     direction vector -> follow delta fields (other ground-axis field)
+--   3..10 turn to face the anchor (8 yaw conventions), auto-run forward
+--   11    follow a fixed NPC standing near the anchor (uses the proven follow path)
 local atan2 = math.atan2 or function(y, x) return math.atan(y, x) end
 local YAW = { {-1, 0}, {1, 0}, {-1, math.pi / 2}, {1, math.pi / 2},
               {-1, -math.pi / 2}, {1, -math.pi / 2}, {-1, math.pi}, {1, math.pi} }
-local LAST_RUNG = 10
+local LAST_RUNG = 11
 
 local function find_landmark()
     local ent, best, bd = mm():GetEntity(), nil, nil
@@ -208,17 +257,21 @@ local function drive_to_anchor(rung, me)
         return move_to(ret.lm)
     end
 
-    local dx = anchor.x - ent:GetLocalPositionX(me)
-    local dy = (anchor.y or 0) - ent:GetLocalPositionY(me)
-    local dz = anchor.z - ent:GetLocalPositionZ(me)
+    local mx, mb = hpos(me)
+    local dx, db = anchor.x - mx, anchor.z - mb
     local ok
-    if rung == 1 then
+    if rung <= 2 then
+        -- which delta field carries the second ground axis?
+        local use_y = (rung == 1) == (ground_b ~= 'Z')
         ok = pcall(function()
-            af:SetFollowDeltaX(dx); af:SetFollowDeltaY(dy); af:SetFollowDeltaZ(dz)
+            af:SetFollowDeltaX(dx)
+            if use_y then af:SetFollowDeltaY(db); af:SetFollowDeltaZ(0)
+            else          af:SetFollowDeltaZ(db); af:SetFollowDeltaY(0) end
+            af:SetFollowDeltaW(1)
         end)
     else
-        local v = YAW[rung - 1]
-        ok = pcall(function() ent:SetLocalPositionYaw(me, v[1] * atan2(dz, dx) + v[2]) end)
+        local v = YAW[rung - 2]
+        ok = pcall(function() ent:SetLocalPositionYaw(me, v[1] * atan2(db, dx) + v[2]) end)
     end
     if not ok then return false end
 
@@ -293,13 +346,13 @@ end
 
 -- True for monsters lying between us and the anchor (roughly on our way home).
 local function on_the_way_filter(me)
-    local ent = mm():GetEntity()
-    local mx, mz = ent:GetLocalPositionX(me), ent:GetLocalPositionZ(me)
+    local mx, mz = hpos(me)
     local ax, az = anchor.x - mx, anchor.z - mz
     local len = math.sqrt(ax * ax + az * az)
     if len < 1 then return function() return false end end
     return function(c)
-        local bx, bz = ent:GetLocalPositionX(c.index) - mx, ent:GetLocalPositionZ(c.index) - mz
+        local px, pz = hpos(c.index)
+        local bx, bz = px - mx, pz - mz
         local along  = (bx * ax + bz * az) / len        -- distance toward the anchor
         local across = math.abs(bx * az - bz * ax) / len -- sideways offset from our path
         return along > 0 and along < len + 3 and across <= 10
@@ -322,6 +375,7 @@ local function tick()
     local pty, ent = mm():GetParty(), mm():GetEntity()
     local me = pty:GetMemberTargetIndex(0)
     if me == 0 then return end
+    detect_axes()
 
     local mystat = ent:GetStatus(me)           -- 0 idle, 1 engaged, 33 resting
     local hpp, mpp = pty:GetMemberHPPercent(0), pty:GetMemberMPPercent(0)
@@ -370,22 +424,29 @@ local function tick()
         if ad <= ANCHOR_TOL then stop_move(); set_state('idle'); return end
         if now - t_state > 90 then giveup("Couldn't reach the anchor."); return end
 
-        local calibrating = cfg.move_method == 0
+        local calibrating = cfg.walk_method == 0
         local function next_rung()
             stop_move()
             ret.rung, ret.good, ret.d, ret.t, ret.lm = ret.rung + 1, 0, nil, now, nil
             return ret.rung > LAST_RUNG
         end
 
-        -- Is the distance to the anchor actually shrinking?
+        -- Are we really heading for the anchor? Compare where we actually moved with the
+        -- straight line to the anchor (so half-working methods don't pass as working).
+        local cx, cb = hpos(me)
         if ret.d == nil then
-            ret.d, ret.t = ad, now
+            ret.d, ret.t, ret.px, ret.pb = ad, now, cx, cb
         elseif now - ret.t >= 1.5 then
-            if ad < ret.d - 0.8 then
+            local mvx, mvb = cx - ret.px, cb - ret.pb
+            local mv = math.sqrt(mvx * mvx + mvb * mvb)
+            local tx, tb = anchor.x - ret.px, anchor.z - ret.pb
+            local tl = math.sqrt(tx * tx + tb * tb)
+            local aligned = mv >= 2 and tl > 0 and (mvx * tx + mvb * tb) / (mv * tl) >= 0.9
+            if aligned then
                 ret.fails = 0
                 ret.good = ret.good + 1
                 if calibrating and ret.good >= 2 then
-                    cfg.move_method = ret.rung
+                    cfg.walk_method = ret.rung
                     mark_dirty()
                     say('Found a way home (method ' .. ret.rung .. '); remembered.')
                 end
@@ -395,10 +456,10 @@ local function tick()
                 ret.fails = ret.fails + 1
                 if ret.fails >= 3 then giveup("Can't get back to the anchor (blocked?)."); return end
             end
-            ret.d, ret.t = ad, now
+            ret.d, ret.t, ret.px, ret.pb = ad, now, cx, cb
         end
 
-        local rung = calibrating and ret.rung or cfg.move_method
+        local rung = calibrating and ret.rung or cfg.walk_method
         if not drive_to_anchor(rung, me) then
             if calibrating then
                 if next_rung() then giveup("None of the ways to walk home worked."); return end
@@ -614,7 +675,7 @@ local function draw_ui()
                 slider('Hunt radius around anchor', 'leash_radius', 5, 60)
                 if imgui.Button('Set anchor here') then set_anchor() end
                 imgui.SameLine()
-                if imgui.Button('Re-detect walking') then cfg.move_method = 0; mark_dirty() end
+                if imgui.Button('Re-detect walking') then cfg.walk_method = 0; ground_b = nil; mark_dirty() end
                 imgui.SameLine()
                 if anchor and anchor.zone == my_zone() then
                     local me = my_index()
@@ -666,7 +727,7 @@ ashita.events.register('command', 'lg_command', function(e)
     elseif sub == 'anchor' then
         set_anchor()
     elseif sub == 'calibrate' then
-        cfg.move_method = 0; mark_dirty()
+        cfg.walk_method = 0; ground_b = nil; mark_dirty()
         say('Will re-detect how to walk home next time.')
     else
         ui_open[1] = not ui_open[1]
