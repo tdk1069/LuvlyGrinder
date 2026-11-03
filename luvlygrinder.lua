@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.6'
+addon.version = '0.7'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -35,9 +35,17 @@ local defaults = T{
     home_b      = 0,                   -- second ground axis (see hpos)
     home_zone   = 0,                   -- 0 = no anchor set
     walk_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
+    camp_mode   = false,               -- don't pull: stay at camp, fight what the party pulls or what attacks us
+    watch_on    = false,               -- wait while a watched party member (the healer) is low on MP
+    watch_name  = '',
+    watch_mp_start = 20,               -- start waiting when their MP% drops below this
+    watch_mp_stop  = 60,               -- carry on once they are back above this
+    ability_gap = 3,                   -- seconds between any two abilities (lets spells finish)
+    abilities   = T{},                 -- list of { cmd, on, delay, gap }
     selected    = T{},                 -- [mobName] = true
 }
 local cfg = settings.load(defaults)
+math.randomseed(os.time())
 
 local running  = false    -- bot on/off (never saved; always starts off)
 local ui_open  = { true }
@@ -129,8 +137,13 @@ end
 -- returns: 'free' | 'ours' | 'theirs'
 local function claim_of(i, ids)
     -- Low word = claimer's server id, high word = a 0/1 flag (per the Ashita SDK).
-    local low = bit.band(mm():GetEntity():GetClaimStatus(i), 0xFFFF)
-    if low == 0 then return 'free' end
+    local ent = mm():GetEntity()
+    local low = bit.band(ent:GetClaimStatus(i), 0xFFFF)
+    if low == 0 then
+        -- engaged but unclaimed and right next to us: it's attacking us (claim lands on its first hit)
+        if ent:GetStatus(i) == 1 and dist(i) <= 12 then return 'ours' end
+        return 'free'
+    end
     return ids[low] and 'ours' or 'theirs'
 end
 
@@ -334,7 +347,8 @@ local function pick_target(filter)
     local now = os.clock()
     for _, c in ipairs(scan()) do
         local in_leash = c.claim == 'ours' or c.ad == nil or c.ad <= cfg.leash_radius
-        if cfg.selected[c.name] and c.claim ~= 'theirs' and in_leash and (blacklist[c.index] or 0) < now
+        local wanted = (cfg.selected[c.name] and not (cfg.camp_mode and c.claim ~= 'ours')) or c.claim == 'ours'
+        if wanted and c.claim ~= 'theirs' and in_leash and (blacklist[c.index] or 0) < now
            and (not filter or filter(c)) then
             local score = c.d - (c.claim == 'ours' and 1000 or 0)
             if not best or score < best.score then best = { index = c.index, score = score, claim = c.claim } end
@@ -360,6 +374,87 @@ local function on_the_way_filter(me)
 end
 
 --------------------------------------------------------------------------------
+-- Healer watch: wait while a chosen party member (the healer) is low on MP
+--------------------------------------------------------------------------------
+local hold = false
+local function healer_hold()
+    if not cfg.watch_on or cfg.watch_name == '' then hold = false; return false end
+    local pty, zone, want = mm():GetParty(), my_zone(), cfg.watch_name:lower()
+    for j = 1, 5 do
+        if pty:GetMemberIsActive(j) ~= 0 and pty:GetMemberZone(j) == zone
+           and (pty:GetMemberName(j) or ''):lower() == want then
+            local mp = pty:GetMemberMPPercent(j)
+            if hold then
+                if mp >= cfg.watch_mp_stop then hold = false end
+            elseif mp < cfg.watch_mp_start then
+                hold = true
+            end
+            return hold
+        end
+    end
+    hold = false      -- not in the party / not in this zone: nothing to wait for
+    return false
+end
+
+--------------------------------------------------------------------------------
+-- Combat abilities: use each one once it is off cooldown, after a random delay
+--------------------------------------------------------------------------------
+local last_ability = 0
+local ab_arm, ab_last = {}, {}     -- by command text: planned fire time / last used
+
+-- Is a "/ja" or "/ma" command off cooldown? Anything we can't look up counts as ready.
+local function ability_ready(c)
+    local kind, name = c:match('^/(%w+)%s+"([^"]+)"')
+    if not kind then kind, name = c:match('^/(%w+)%s+([^%s<]+)') end
+    if not kind then return true end
+    kind = kind:lower()
+    local res, rec = AshitaCore:GetResourceManager(), mm():GetRecast()
+    if kind == 'ja' or kind == 'jobability' then
+        local ab
+        for lang = 0, 2 do
+            local ok, r = pcall(function() return res:GetAbilityByName(name, lang) end)
+            if ok and r then ab = r; break end
+        end
+        if not ab then return true end
+        for x = 0, 31 do
+            local id = rec:GetAbilityTimerId(x)
+            if (id ~= 0 or x == 0) and id == ab.RecastTimerId then
+                return rec:GetAbilityTimer(x) <= 0
+            end
+        end
+        return true
+    elseif kind == 'ma' or kind == 'magic' then
+        local sp
+        for lang = 0, 2 do
+            local ok, r = pcall(function() return res:GetSpellByName(name, lang) end)
+            if ok and r then sp = r; break end
+        end
+        if not sp then return true end
+        return rec:GetSpellTimer(sp.Index) <= 0
+    end
+    return true
+end
+
+local function use_abilities(now, mystat)
+    if mystat ~= 1 or following then return end
+    if now - last_ability < cfg.ability_gap or now - last_ws < 2 then return end
+    for _, e in ipairs(cfg.abilities) do
+        if e.on and e.cmd and e.cmd ~= '' and now - (ab_last[e.cmd] or 0) >= (e.gap or 0) then
+            if ability_ready(e.cmd) then
+                if not ab_arm[e.cmd] then ab_arm[e.cmd] = now + math.random() * (e.delay or 0) end
+                if now >= ab_arm[e.cmd] then
+                    cmd(e.cmd)
+                    ab_last[e.cmd], last_ability, ab_arm[e.cmd] = now, now, nil
+                    return                      -- one per tick
+                end
+            else
+                ab_arm[e.cmd] = nil
+            end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
 -- Brain
 --------------------------------------------------------------------------------
 local function abandon()
@@ -380,10 +475,18 @@ local function tick()
     local mystat = ent:GetStatus(me)           -- 0 idle, 1 engaged, 33 resting
     local hpp, mpp = pty:GetMemberHPPercent(0), pty:GetMemberMPPercent(0)
     local ids, now = party_ids(), os.clock()
+    local waiting = healer_hold()              -- watched party member is low on MP
 
     -- Resting -----------------------------------------------------------------
     if state == 'rest' then
-        local done = hpp >= cfg.rest_stop and (not cfg.use_mp or mpp >= cfg.mp_stop)
+        -- Attacked (or a party mob is on us) while sitting: stand up and defend.
+        local _, tc = pick_target()
+        if tc == 'ours' then
+            if mystat == 33 then cmd('/heal off') end
+            set_state('idle')
+            return
+        end
+        local done = hpp >= cfg.rest_stop and (not cfg.use_mp or mpp >= cfg.mp_stop) and not waiting
         if done then
             if mystat == 33 then cmd('/heal off') end
             set_state('stand')                 -- give the stand-up animation time to finish
@@ -398,7 +501,8 @@ local function tick()
     -- Standing up: wait for the status to clear, then a short delay, before moving.
     -- (Moving mid stand-up cancels auto-run, which is what caused 'follow cancelled'.)
     if state == 'stand' then
-        if mystat == 1 then
+        local _, tc = pick_target()
+        if mystat == 1 or tc == 'ours' then
             set_state('idle')                  -- something attacked us while standing
         elseif mystat == 33 then
             if now - t_state > 3 then cmd('/heal off'); t_state = now end
@@ -491,8 +595,8 @@ local function tick()
                 return
             end
         end
-        if need_rest and tclaim ~= 'ours' then
-            -- Low HP/MP and nothing is attacking us: don't start another fight.
+        if (need_rest or waiting) and tclaim ~= 'ours' then
+            -- Low HP/MP (or waiting for the healer) and nothing is attacking us: don't start another fight.
             -- Right after a kill we're still flagged engaged, so disengage and
             -- wait for that to clear before resting.
             stop_move()
@@ -505,7 +609,7 @@ local function tick()
         tgt = t
         if tgt then
             pulls = 0
-            if cfg.pull_mode == 3 then face_next = 0; set_state('fight') else set_state('approach') end
+            if cfg.pull_mode == 3 or tclaim == 'ours' then face_next = 0; set_state('fight') else set_state('approach') end
         end
         return
     end
@@ -532,8 +636,16 @@ local function tick()
         return
     end
 
+    -- Something started attacking us while we were still heading out / pulling: deal with it first.
+    if claim == 'free' and (state == 'approach' or state == 'pull') then
+        local t2, c2 = pick_target()
+        if c2 == 'ours' and t2 ~= tgt then
+            stop_move(); tgt = t2; face_next = 0; set_state('fight'); return
+        end
+    end
+
     if state == 'approach' then
-        if need_rest and claim == 'free' then      -- HP/MP dipped before we pulled: back off and rest
+        if (need_rest or waiting) and claim == 'free' then      -- HP/MP dipped before we pulled: back off and rest
             stop_move(); tgt = nil; set_state('idle'); return
         end
         if d <= cfg.pull_range then
@@ -555,7 +667,7 @@ local function tick()
         end
 
     elseif state == 'fight' then
-        if claim == 'free' and mystat ~= 1 and need_rest then   -- melee mode: HP dipped on the way in
+        if claim == 'free' and mystat ~= 1 and (need_rest or waiting) then   -- melee mode: HP dipped on the way in
             stop_move(); tgt = nil; set_state('idle'); return
         end
         -- Melee mode: run up first, then engage (don't engage from across the room).
@@ -577,7 +689,10 @@ local function tick()
         end
 
         -- Weapon skill ------------------------------------------------------------
+        use_abilities(now, mystat)
+
         if cfg.ws_on and mystat == 1 and not following and d <= cfg.melee_range + 1
+           and now - last_ability > 1.5
            and pty:GetMemberTP(0) >= cfg.ws_tp
            and ent:GetHPPercent(tgt) >= cfg.ws_min_hp
            and now - last_ws > 3 then
@@ -605,6 +720,8 @@ local function textbox(label, key)
     local v = { cfg[key] }
     if imgui.InputText(label, v, 128) then cfg[key] = v[1]; mark_dirty() end
 end
+
+local new_ability = { '' }
 
 local PULL_MODES = {
     { 'Spell / ability', 'Pull from range with a spell or ability' },
@@ -660,6 +777,23 @@ local function draw_ui()
                 slider('Rest below MP%', 'mp_start', 0, 95)
                 slider('Rest until MP%', 'mp_stop', 10, 100)
             end
+            imgui.Separator()
+            if check('Wait while a party member is low on MP', 'watch_on') then
+                local pty = mm():GetParty()
+                local cur = cfg.watch_name ~= '' and cfg.watch_name or '(pick a member)'
+                if imgui.BeginCombo('Watch', cur) then
+                    for j = 1, 5 do
+                        if pty:GetMemberIsActive(j) ~= 0 then
+                            local nm = pty:GetMemberName(j)
+                            if imgui.Selectable(nm, nm == cfg.watch_name) then cfg.watch_name = nm; mark_dirty() end
+                        end
+                    end
+                    imgui.EndCombo()
+                end
+                slider('Wait when their MP% is below', 'watch_mp_start', 0, 90)
+                slider('Carry on once their MP% is above', 'watch_mp_stop', 10, 100)
+                if hold then imgui.Text('Waiting for ' .. cfg.watch_name .. ' to recover MP...') end
+            end
         end
 
         if imgui.CollapsingHeader('4. Weapon skill') then
@@ -670,7 +804,9 @@ local function draw_ui()
             end
         end
 
-        if imgui.CollapsingHeader('5. Home spot (anchor)') then
+        if imgui.CollapsingHeader('5. Home spot / camp') then
+            check('Camp mode: let someone else pull', 'camp_mode')
+            if cfg.camp_mode then imgui.TextDisabled('Never pulls. Fights what the party pulls or what attacks us') end
             if check('Run back to the anchor and hunt around it', 'leash_on') then
                 slider('Hunt radius around anchor', 'leash_radius', 5, 60)
                 if imgui.Button('Set anchor here') then set_anchor() end
@@ -685,6 +821,31 @@ local function draw_ui()
                     imgui.TextDisabled('no anchor in this zone')
                 end
             end
+        end
+
+        if imgui.CollapsingHeader('6. Combat abilities') then
+            imgui.TextDisabled('Used while fighting, once off cooldown')
+            local remove
+            for idx, e in ipairs(cfg.abilities) do
+                local on = { e.on }
+                if imgui.Checkbox(e.cmd .. '###abon' .. idx, on) then e.on = on[1]; mark_dirty() end
+                imgui.SameLine()
+                if imgui.SmallButton('remove###abrm' .. idx) then remove = idx end
+                local dl = { e.delay }
+                if imgui.SliderInt('Random delay up to (s)###abdl' .. idx, dl, 0, 30) then e.delay = dl[1]; mark_dirty() end
+                local gp = { e.gap }
+                if imgui.SliderInt('At least this many s apart###abgp' .. idx, gp, 0, 300) then e.gap = gp[1]; mark_dirty() end
+            end
+            if remove then table.remove(cfg.abilities, remove); mark_dirty() end
+            imgui.InputText('###abnew', new_ability, 128)
+            imgui.SameLine()
+            if imgui.Button('Add') and new_ability[1] ~= '' then
+                cfg.abilities[#cfg.abilities + 1] = { cmd = new_ability[1], on = true, delay = 5, gap = 0 }
+                new_ability[1] = ''
+                mark_dirty()
+            end
+            imgui.TextDisabled('e.g.  /ja "Berserk" <me>   or   /ma "Haste" <me>')
+            slider('Pause after any ability (s)', 'ability_gap', 1, 10)
         end
     end
     imgui.End()

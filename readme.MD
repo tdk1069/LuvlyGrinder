@@ -1,4 +1,4 @@
-# LuvlyGrinder v0.5
+# LuvlyGrinder v0.7
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -35,7 +35,8 @@ Scan, then run to pull range (or straight up to the monster in Melee mode), stop
 
 - It ignores monsters claimed by anyone outside your party.
 - If someone steals your target mid-fight, it drops it and moves on.
-- Monsters already attacking you or your party are fought first.
+- Monsters already attacking you or your party are fought first, even ones you didn't tick.
+- If something attacks you while you're resting, the bot stands up and defends.
 
 ## Settings
 
@@ -51,12 +52,17 @@ All settings save automatically for each character. Enabled does not save (the b
 - **Rest below HP%**: don't start a new fight below this.
 - **Rest until HP%**: stop resting at this.
 - **Also rest on MP**: the same idea for MP.
+- **Wait while a party member is low on MP**: pick your healer from the list. When their MP drops below the first number, the bot sits and starts no new fights until they're back above the second number.
 - **Use weapon skill**: set the WS command, the TP to fire at, and a minimum mob HP% so it doesn't waste TP on a nearly dead mob.
 - **Home spot (anchor)**: stand where you want to hunt, tick the option and press **Set anchor here**. After each kill the bot runs back to that spot (roughly, within about 5 yalms) and then hunts only the monsters inside your radius around it. It won't run past a monster that's on the way home. It hunts that one first.
+- **Camp mode: let someone else pull**: the bot never pulls. It stays at the camp (use the anchor to hold a spot) and fights only monsters that a party member has pulled, or that attack you.
+- **Combat abilities**: type a command such as `/ja "Berserk" <me>` or `/ma "Haste" <me>` and press **Add**. While fighting, the bot uses each one once it is off cooldown, after a random delay of up to the number of seconds you set. "At least this many s apart" is a safety floor, useful for commands the bot can't read a cooldown for (items, for example). Untick an ability to switch it off, or press **remove**.
 
 ## Tips
 
 - Start with a pull range a little under your spell's range, because the bot checks distance four times a second.
 - Don't touch the movement keys while it runs, as manual movement cancels auto-run.
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
+- If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
+- Setting the anchor needs a few NPCs or monsters in view, because the bot uses them to work out which way the map axes run.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
