@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.7'
+addon.version = '0.8'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -729,126 +729,248 @@ local PULL_MODES = {
     { 'Melee (run up)',  'No pull: run up and attack. Works for any class' },
 }
 
+-- Theme: dark with a teal accent ----------------------------------------------------
+local C = {
+    accent       = { 0.286, 0.800, 0.757, 1.0 },   -- teal
+    accent_dark  = { 0.180, 0.620, 0.600, 1.0 },
+    accent_darker= { 0.120, 0.420, 0.410, 1.0 },
+    bg_dark      = { 0.047, 0.055, 0.059, 0.97 },
+    bg_medium    = { 0.082, 0.094, 0.102, 1.0 },
+    bg_light     = { 0.118, 0.137, 0.149, 1.0 },
+    bg_lighter   = { 0.161, 0.188, 0.204, 1.0 },
+    text         = { 0.840, 0.880, 0.890, 1.0 },
+    muted        = { 0.550, 0.620, 0.630, 1.0 },
+    border       = { 0.220, 0.280, 0.290, 1.0 },
+}
+local TINT      = { C.accent[1], C.accent[2], C.accent[3], 0.25 }
+local TINT_HI   = { C.accent[1], C.accent[2], C.accent[3], 0.32 }
+local CLEAR     = { 0, 0, 0, 0 }
+
+-- Returns how many colours / vars were pushed so they can be popped exactly.
+local function push_theme()
+    local colors = {
+        { ImGuiCol_WindowBg, C.bg_dark },        { ImGuiCol_ChildBg, CLEAR },
+        { ImGuiCol_TitleBg, C.bg_medium },       { ImGuiCol_TitleBgActive, C.bg_light },
+        { ImGuiCol_TitleBgCollapsed, C.bg_dark },
+        { ImGuiCol_FrameBg, C.bg_medium },       { ImGuiCol_FrameBgHovered, C.bg_light },
+        { ImGuiCol_FrameBgActive, C.bg_lighter },
+        { ImGuiCol_Header, C.bg_light },         { ImGuiCol_HeaderHovered, C.bg_lighter },
+        { ImGuiCol_HeaderActive, TINT_HI },
+        { ImGuiCol_Border, C.border },           { ImGuiCol_Text, C.text },
+        { ImGuiCol_TextDisabled, C.muted },
+        { ImGuiCol_Button, C.bg_medium },        { ImGuiCol_ButtonHovered, C.bg_light },
+        { ImGuiCol_ButtonActive, C.bg_lighter },
+        { ImGuiCol_CheckMark, C.accent },
+        { ImGuiCol_SliderGrab, C.accent_dark },  { ImGuiCol_SliderGrabActive, C.accent },
+        { ImGuiCol_ScrollbarBg, C.bg_medium },   { ImGuiCol_ScrollbarGrab, C.bg_lighter },
+        { ImGuiCol_ScrollbarGrabHovered, C.border }, { ImGuiCol_ScrollbarGrabActive, C.accent_dark },
+        { ImGuiCol_Separator, C.border },        { ImGuiCol_PopupBg, C.bg_medium },
+        { ImGuiCol_ResizeGrip, C.accent_darker },{ ImGuiCol_ResizeGripHovered, C.accent_dark },
+        { ImGuiCol_ResizeGripActive, C.accent },
+    }
+    local vars = {
+        { ImGuiStyleVar_WindowPadding, { 12, 12 } }, { ImGuiStyleVar_FramePadding, { 6, 4 } },
+        { ImGuiStyleVar_ItemSpacing, { 8, 7 } },     { ImGuiStyleVar_FrameRounding, 4.0 },
+        { ImGuiStyleVar_WindowRounding, 6.0 },       { ImGuiStyleVar_ChildRounding, 4.0 },
+        { ImGuiStyleVar_PopupRounding, 4.0 },        { ImGuiStyleVar_ScrollbarRounding, 4.0 },
+        { ImGuiStyleVar_GrabRounding, 4.0 },
+    }
+    for _, p in ipairs(colors) do imgui.PushStyleColor(p[1], p[2]) end
+    for _, p in ipairs(vars)   do imgui.PushStyleVar(p[1], p[2]) end
+    return #colors, #vars
+end
+
+local function heading(t)
+    imgui.TextColored(C.accent, t)
+    imgui.Separator()
+    imgui.Spacing()
+end
+local function subheading(t) imgui.Spacing(); imgui.TextColored(C.accent_dark, t) end
+local function note(t) imgui.TextDisabled(t) end
+
+-- Pages (one per sidebar entry) ------------------------------------------------------
+local function page_monsters()
+    heading('Monsters')
+    note('Tick the monsters you want to hunt.')
+    imgui.Spacing()
+    if #mobs == 0 then note('none in range') end
+    for _, m in ipairs(mobs) do
+        local c = { cfg.selected[m.name] == true }
+        local label = string.format('%s   x%d   (nearest %.1fy)###mob_%s', m.name, m.count, m.nearest, m.name)
+        if imgui.Checkbox(label, c) then cfg.selected[m.name] = c[1] or nil; mark_dirty() end
+    end
+    imgui.Spacing()
+    if anchor_active() then
+        note('Hunting around the anchor (see Camp & Home).')
+    else
+        slider('Scan radius', 'scan_radius', 5, 50)
+    end
+end
+
+local function page_pull()
+    heading('How to pull')
+    if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
+        for i, m in ipairs(PULL_MODES) do
+            if imgui.Selectable(m[1], cfg.pull_mode == i) then cfg.pull_mode = i; mark_dirty() end
+        end
+        imgui.EndCombo()
+    end
+    note(PULL_MODES[cfg.pull_mode][2])
+    imgui.Spacing()
+    if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
+    if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
+end
+
+local function page_resting()
+    heading('Resting')
+    slider('Rest below HP%', 'rest_start', 5, 95)
+    slider('Rest until HP%', 'rest_stop', 10, 100)
+    slider('Wait after standing (sec)', 'stand_delay', 0, 5)
+    if check('Also rest on MP', 'use_mp') then
+        slider('Rest below MP%', 'mp_start', 0, 95)
+        slider('Rest until MP%', 'mp_stop', 10, 100)
+    end
+
+    subheading('Healer')
+    if check('Wait while a party member is low on MP', 'watch_on') then
+        local pty = mm():GetParty()
+        local cur = cfg.watch_name ~= '' and cfg.watch_name or '(pick a member)'
+        if imgui.BeginCombo('Watch', cur) then
+            for j = 1, 5 do
+                if pty:GetMemberIsActive(j) ~= 0 then
+                    local nm = pty:GetMemberName(j)
+                    if imgui.Selectable(nm, nm == cfg.watch_name) then cfg.watch_name = nm; mark_dirty() end
+                end
+            end
+            imgui.EndCombo()
+        end
+        slider('Wait when their MP% is below', 'watch_mp_start', 0, 90)
+        slider('Carry on once their MP% is above', 'watch_mp_stop', 10, 100)
+    end
+end
+
+local function page_combat()
+    heading('Combat')
+
+    imgui.TextColored(C.accent_dark, 'Weapon skill')
+    if check('Use weapon skill', 'ws_on') then
+        textbox('WS command', 'ws_cmd')
+        slider('WS at TP', 'ws_tp', 1000, 3000)
+        slider('Skip WS if mob HP% below', 'ws_min_hp', 0, 90)
+    end
+
+    subheading('Abilities')
+    note('Used while fighting, once off cooldown.')
+    local remove
+    for idx, e in ipairs(cfg.abilities) do
+        local on = { e.on }
+        if imgui.Checkbox((e.cmd or '?') .. '###abon' .. idx, on) then e.on = on[1]; mark_dirty() end
+        imgui.SameLine()
+        if imgui.SmallButton('remove###abrm' .. idx) then remove = idx end
+        local dl = { e.delay or 0 }
+        if imgui.SliderInt('Random delay up to (s)###abdl' .. idx, dl, 0, 30) then e.delay = dl[1]; mark_dirty() end
+        local gp = { e.gap or 0 }
+        if imgui.SliderInt('At least this many s apart###abgp' .. idx, gp, 0, 300) then e.gap = gp[1]; mark_dirty() end
+    end
+    if remove then table.remove(cfg.abilities, remove); mark_dirty() end
+    imgui.Spacing()
+    imgui.InputText('###abnew', new_ability, 128)
+    imgui.SameLine()
+    if imgui.Button('Add') and new_ability[1] ~= '' then
+        cfg.abilities[#cfg.abilities + 1] = { cmd = new_ability[1], on = true, delay = 5, gap = 0 }
+        new_ability[1] = ''
+        mark_dirty()
+    end
+    note('e.g.  /ja "Berserk" <me>   or   /ma "Haste" <me>')
+    slider('Pause after any ability (s)', 'ability_gap', 1, 10)
+end
+
+local function page_camp()
+    heading('Camp & Home')
+    check('Camp mode: let someone else pull', 'camp_mode')
+    if cfg.camp_mode then note('Never pulls. Fights what the party pulls or what attacks us.') end
+
+    subheading('Home spot')
+    if check('Run back to the anchor and hunt around it', 'leash_on') then
+        slider('Hunt radius around anchor', 'leash_radius', 5, 60)
+        if imgui.Button('Set anchor here') then set_anchor() end
+        imgui.SameLine()
+        if imgui.Button('Re-detect walking') then cfg.walk_method = 0; ground_b = nil; mark_dirty() end
+        if anchor and anchor.zone == my_zone() then
+            local me = my_index()
+            imgui.Text(string.format('Anchor is %.0f yalms away', me ~= 0 and anchor_dist(me) or 0))
+            if os.clock() < anchor_giveup then note('Paused: could not get back to it.') end
+        else
+            note('No anchor set in this zone.')
+        end
+    end
+end
+
+local CATEGORIES = {
+    { 'Monsters',    page_monsters },
+    { 'Pull',        page_pull },
+    { 'Resting',     page_resting },
+    { 'Combat',      page_combat },
+    { 'Camp & Home', page_camp },
+}
+local selected_cat = 1
+local SIDEBAR_W = 150
+
+local function draw_sidebar()
+    imgui.BeginChild('lg_sidebar', { SIDEBAR_W, 0 }, ImGuiChildFlags_None)
+    imgui.PushStyleVar(ImGuiStyleVar_FramePadding, { 10, 8 })
+    for i, cat in ipairs(CATEGORIES) do
+        if i == selected_cat then
+            imgui.PushStyleColor(ImGuiCol_Button, TINT)
+            imgui.PushStyleColor(ImGuiCol_ButtonHovered, TINT)
+            imgui.PushStyleColor(ImGuiCol_ButtonActive, TINT)
+        else
+            imgui.PushStyleColor(ImGuiCol_Button, CLEAR)
+            imgui.PushStyleColor(ImGuiCol_ButtonHovered, C.bg_light)
+            imgui.PushStyleColor(ImGuiCol_ButtonActive, C.bg_lighter)
+        end
+        local bx, by = imgui.GetCursorScreenPos()
+        if imgui.Button(cat[1], { SIDEBAR_W - 16, 32 }) then selected_cat = i end
+        if i == selected_cat then   -- accent bar on the left edge
+            imgui.GetWindowDrawList():AddRectFilled({ bx, by + 4 }, { bx + 3, by + 28 }, imgui.GetColorU32(C.accent), 1.5)
+        end
+        imgui.PopStyleColor(3)
+    end
+    imgui.PopStyleVar()
+    imgui.EndChild()
+end
+
 local function draw_ui()
     if not ui_open[1] then return end
-    imgui.SetNextWindowSize({ 420, 0 }, ImGuiCond_FirstUseEver)
-    if imgui.Begin('LuvlyGrinder', ui_open, ImGuiWindowFlags_AlwaysAutoResize) then
+    local ncol, nvar = push_theme()
+    imgui.SetNextWindowSize({ 640, 460 }, ImGuiCond_FirstUseEver)
+    if imgui.Begin('LuvlyGrinder v' .. addon.version .. '###LuvlyGrinderCfg', ui_open, ImGuiWindowFlags_NoCollapse) then
+        -- Always-visible status strip
         local en = { running }
         if imgui.Checkbox('Enabled', en) then
             if en[1] then running = true else stop_all() end
         end
-        imgui.SameLine(); imgui.Text('State: ' .. state)
+        imgui.SameLine()
+        imgui.TextColored(C.accent, 'State: ' .. state)
         if tgt and alive(tgt) then
-            imgui.Text(string.format('Target: %s (%.1fy)', mm():GetEntity():GetName(tgt), dist(tgt)))
-        end
-
-        if imgui.CollapsingHeader('1. Pick monsters', ImGuiTreeNodeFlags_DefaultOpen) then
-            imgui.TextDisabled('Tick the ones to hunt')
-            if #mobs == 0 then imgui.TextDisabled('none in range') end
-            for _, m in ipairs(mobs) do
-                local c = { cfg.selected[m.name] == true }
-                local label = string.format('%s  x%d  (nearest %.1fy)###mob_%s', m.name, m.count, m.nearest, m.name)
-                if imgui.Checkbox(label, c) then cfg.selected[m.name] = c[1] or nil; mark_dirty() end
-            end
-            if anchor_active() then
-                imgui.TextDisabled('Hunting around the anchor (see section 5)')
-            else
-                slider('Scan radius', 'scan_radius', 5, 50)
-            end
-        end
-
-        if imgui.CollapsingHeader('2. How to pull', ImGuiTreeNodeFlags_DefaultOpen) then
-            if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
-                for i, m in ipairs(PULL_MODES) do
-                    if imgui.Selectable(m[1], cfg.pull_mode == i) then cfg.pull_mode = i; mark_dirty() end
-                end
-                imgui.EndCombo()
-            end
-            imgui.TextDisabled(PULL_MODES[cfg.pull_mode][2])
-            if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
-            if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
-        end
-
-        if imgui.CollapsingHeader('3. Resting') then
-            slider('Rest below HP%', 'rest_start', 5, 95)
-            slider('Rest until HP%', 'rest_stop', 10, 100)
-            slider('Wait after standing (sec)', 'stand_delay', 0, 5)
-            if check('Also rest on MP', 'use_mp') then
-                slider('Rest below MP%', 'mp_start', 0, 95)
-                slider('Rest until MP%', 'mp_stop', 10, 100)
-            end
-            imgui.Separator()
-            if check('Wait while a party member is low on MP', 'watch_on') then
-                local pty = mm():GetParty()
-                local cur = cfg.watch_name ~= '' and cfg.watch_name or '(pick a member)'
-                if imgui.BeginCombo('Watch', cur) then
-                    for j = 1, 5 do
-                        if pty:GetMemberIsActive(j) ~= 0 then
-                            local nm = pty:GetMemberName(j)
-                            if imgui.Selectable(nm, nm == cfg.watch_name) then cfg.watch_name = nm; mark_dirty() end
-                        end
-                    end
-                    imgui.EndCombo()
-                end
-                slider('Wait when their MP% is below', 'watch_mp_start', 0, 90)
-                slider('Carry on once their MP% is above', 'watch_mp_stop', 10, 100)
-                if hold then imgui.Text('Waiting for ' .. cfg.watch_name .. ' to recover MP...') end
-            end
-        end
-
-        if imgui.CollapsingHeader('4. Weapon skill') then
-            if check('Use weapon skill', 'ws_on') then
-                textbox('WS command', 'ws_cmd')
-                slider('WS at TP', 'ws_tp', 1000, 3000)
-                slider('Skip WS if mob HP% below', 'ws_min_hp', 0, 90)
-            end
-        end
-
-        if imgui.CollapsingHeader('5. Home spot / camp') then
-            check('Camp mode: let someone else pull', 'camp_mode')
-            if cfg.camp_mode then imgui.TextDisabled('Never pulls. Fights what the party pulls or what attacks us') end
-            if check('Run back to the anchor and hunt around it', 'leash_on') then
-                slider('Hunt radius around anchor', 'leash_radius', 5, 60)
-                if imgui.Button('Set anchor here') then set_anchor() end
-                imgui.SameLine()
-                if imgui.Button('Re-detect walking') then cfg.walk_method = 0; ground_b = nil; mark_dirty() end
-                imgui.SameLine()
-                if anchor and anchor.zone == my_zone() then
-                    local me = my_index()
-                    imgui.Text(string.format('%.0fy away', me ~= 0 and anchor_dist(me) or 0))
-                    if os.clock() < anchor_giveup then imgui.TextDisabled('paused: could not get back') end
-                else
-                    imgui.TextDisabled('no anchor in this zone')
-                end
-            end
-        end
-
-        if imgui.CollapsingHeader('6. Combat abilities') then
-            imgui.TextDisabled('Used while fighting, once off cooldown')
-            local remove
-            for idx, e in ipairs(cfg.abilities) do
-                local on = { e.on }
-                if imgui.Checkbox(e.cmd .. '###abon' .. idx, on) then e.on = on[1]; mark_dirty() end
-                imgui.SameLine()
-                if imgui.SmallButton('remove###abrm' .. idx) then remove = idx end
-                local dl = { e.delay }
-                if imgui.SliderInt('Random delay up to (s)###abdl' .. idx, dl, 0, 30) then e.delay = dl[1]; mark_dirty() end
-                local gp = { e.gap }
-                if imgui.SliderInt('At least this many s apart###abgp' .. idx, gp, 0, 300) then e.gap = gp[1]; mark_dirty() end
-            end
-            if remove then table.remove(cfg.abilities, remove); mark_dirty() end
-            imgui.InputText('###abnew', new_ability, 128)
             imgui.SameLine()
-            if imgui.Button('Add') and new_ability[1] ~= '' then
-                cfg.abilities[#cfg.abilities + 1] = { cmd = new_ability[1], on = true, delay = 5, gap = 0 }
-                new_ability[1] = ''
-                mark_dirty()
-            end
-            imgui.TextDisabled('e.g.  /ja "Berserk" <me>   or   /ma "Haste" <me>')
-            slider('Pause after any ability (s)', 'ability_gap', 1, 10)
+            imgui.Text(string.format('   Target: %s (%.1fy)', mm():GetEntity():GetName(tgt), dist(tgt)))
         end
+        if hold then imgui.TextColored(C.muted, 'Waiting for ' .. cfg.watch_name .. ' to recover MP...') end
+        imgui.Separator()
+        imgui.Spacing()
+
+        draw_sidebar()
+        imgui.SameLine()
+        imgui.BeginChild('lg_content', { 0, 0 }, ImGuiChildFlags_None)
+        imgui.PushItemWidth(260)
+        CATEGORIES[selected_cat][2]()
+        imgui.PopItemWidth()
+        imgui.EndChild()
     end
     imgui.End()
+    imgui.PopStyleColor(ncol)
+    imgui.PopStyleVar(nvar)
 end
 
 --------------------------------------------------------------------------------
