@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.8'
+addon.version = '0.9'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -53,6 +53,9 @@ local mobs     = {}       -- grouped scan results for the UI
 local blacklist = {}      -- [index] = os.clock() expiry
 local anchor   = nil      -- { x, z, zone } (loaded from settings below)
 if cfg.home_zone ~= 0 then anchor = { x = cfg.home_x, z = cfg.home_b, zone = cfg.home_zone } end
+local THREAT_RANGE = 50   -- how far away an attacker can be and still be noticed (entity data goes stale past this)
+local hurt_until, last_hpp = 0, 100   -- 'we just lost HP' window, used to spot unseen attackers
+local party_idx, my_claim_id = {}, 0  -- party members' entity indices / our claim id (set by party_ids)
 local ground_b = nil      -- second ground axis: 'Y' | 'Z' (detected, see detect_axes)
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
 local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
@@ -126,25 +129,42 @@ end
 
 local function party_ids()
     local ids, pty = {}, mm():GetParty()
+    party_idx = {}
     for j = 0, 17 do
         if pty:GetMemberIsActive(j) == 1 then
-            ids[bit.band(pty:GetMemberServerId(j), 0xFFFF)] = true
+            local id = bit.band(pty:GetMemberServerId(j), 0xFFFF)
+            ids[id] = true
+            if j == 0 then my_claim_id = id end
+            local ti = pty:GetMemberTargetIndex(j)
+            if ti and ti ~= 0 then party_idx[ti] = true end
         end
     end
     return ids
 end
 
--- returns: 'free' | 'ours' | 'theirs'
+-- returns: 'free' | 'ours' | 'theirs', and for 'ours' a second value:
+--   'me'    = it is on us (we claimed it, it is targeting us, or it is hitting us)
+--   'party' = a party member claimed it or is its target
+-- Casters and archers attack from range, so "on us" is judged by claim / target, not by distance.
 local function claim_of(i, ids)
     -- Low word = claimer's server id, high word = a 0/1 flag (per the Ashita SDK).
     local ent = mm():GetEntity()
     local low = bit.band(ent:GetClaimStatus(i), 0xFFFF)
-    if low == 0 then
-        -- engaged but unclaimed and right next to us: it's attacking us (claim lands on its first hit)
-        if ent:GetStatus(i) == 1 and dist(i) <= 12 then return 'ours' end
-        return 'free'
+    if low ~= 0 then
+        if low == my_claim_id then return 'ours', 'me' end
+        return (ids[low] and 'ours' or 'theirs'), 'party'
     end
-    return ids[low] and 'ours' or 'theirs'
+    if ent:GetStatus(i) == 1 then               -- engaged but not claimed yet (claim lands on its first hit)
+        local d = dist(i)
+        local ok, t = pcall(function() return ent:GetTargetedIndex(i) end)
+        if ok and type(t) == 'number' and t ~= 0 then
+            if t == mm():GetParty():GetMemberTargetIndex(0) then return 'ours', 'me' end
+            if party_idx[t] then return 'ours', 'party' end
+        end
+        if d <= 12 then return 'ours', 'me' end                                  -- right next to us
+        if os.clock() < hurt_until and d <= THREAT_RANGE then return 'ours', 'me' end   -- we're losing HP and it is engaged
+    end
+    return 'free'
 end
 
 local function alive(i)
@@ -315,15 +335,18 @@ local function scan()
         if bit.band(ent:GetSpawnFlags(i), 0x10) ~= 0 and alive(i) then
             local name = ent:GetName(i)
             if name and name ~= '' then
-                local d, claim = dist(i), claim_of(i, ids)
+                local d = dist(i)
+                local claim, why = claim_of(i, ids)
                 local ad = use_anchor and anchor_dist(i) or nil
                 local inside
                 if use_anchor then
                     -- hunt area is a circle around the anchor (plus anything already on us)
-                    inside = ad <= cfg.leash_radius or (claim == 'ours' and d <= cfg.scan_radius)
+                    inside = ad <= cfg.leash_radius
                 else
                     inside = d <= cfg.scan_radius
                 end
+                -- Anything on us counts at any range (casters!); party claims only nearby.
+                if claim == 'ours' and d <= THREAT_RANGE and (why == 'me' or d <= cfg.scan_radius) then inside = true end
                 if inside then
                     local g = groups[name] or { name = name, count = 0, nearest = 999 }
                     g.count = g.count + 1
@@ -476,6 +499,8 @@ local function tick()
     local hpp, mpp = pty:GetMemberHPPercent(0), pty:GetMemberMPPercent(0)
     local ids, now = party_ids(), os.clock()
     local waiting = healer_hold()              -- watched party member is low on MP
+    if hpp < last_hpp then hurt_until = now + 6 end   -- lost HP just now: an attacker may be out of sight
+    last_hpp = hpp
 
     -- Resting -----------------------------------------------------------------
     if state == 'rest' then
@@ -671,7 +696,7 @@ local function tick()
             stop_move(); tgt = nil; set_state('idle'); return
         end
         -- Melee mode: run up first, then engage (don't engage from across the room).
-        if mystat ~= 1 and now - last_attack > 2 and (cfg.pull_mode ~= 3 or d <= cfg.melee_range + 2) then
+        if mystat ~= 1 and now - last_attack > 2 and d <= cfg.melee_range + 2 then
             set_target(tgt)
             cmd('/attack <t>')
             last_attack = now
@@ -789,16 +814,53 @@ local function subheading(t) imgui.Spacing(); imgui.TextColored(C.accent_dark, t
 local function note(t) imgui.TextDisabled(t) end
 
 -- Pages (one per sidebar entry) ------------------------------------------------------
+local new_mob = { '' }
+
 local function page_monsters()
     heading('Monsters')
-    note('Tick the monsters you want to hunt.')
+    note('Tick the monsters you want to hunt. Ticked names stay listed even when out of range.')
     imgui.Spacing()
-    if #mobs == 0 then note('none in range') end
+
+    local seen = {}
     for _, m in ipairs(mobs) do
+        seen[m.name] = true
         local c = { cfg.selected[m.name] == true }
         local label = string.format('%s   x%d   (nearest %.1fy)###mob_%s', m.name, m.count, m.nearest, m.name)
         if imgui.Checkbox(label, c) then cfg.selected[m.name] = c[1] or nil; mark_dirty() end
     end
+
+    -- Ticked names that aren't in range right now: keep them visible so they can be unticked.
+    local absent = {}
+    for name in pairs(cfg.selected) do
+        if not seen[name] then absent[#absent + 1] = name end
+    end
+    table.sort(absent)
+    for _, name in ipairs(absent) do
+        local c = { true }
+        if imgui.Checkbox(name .. '   (not in range)###mob_' .. name, c) then
+            cfg.selected[name] = c[1] or nil
+            mark_dirty()
+        end
+    end
+    if #mobs == 0 and #absent == 0 then note('Nothing in range and nothing ticked.') end
+
+    imgui.Spacing()
+    if #absent + #mobs > 0 and imgui.Button('Clear all ticks') then
+        for _, name in ipairs(absent) do cfg.selected[name] = nil end
+        for _, m in ipairs(mobs) do cfg.selected[m.name] = nil end
+        mark_dirty()
+    end
+
+    subheading('Add by name')
+    note('Tick a monster before it is in range.')
+    imgui.InputText('###newmob', new_mob, 64)
+    imgui.SameLine()
+    if imgui.Button('Add###addmob') and new_mob[1] ~= '' then
+        cfg.selected[new_mob[1]] = true
+        new_mob[1] = ''
+        mark_dirty()
+    end
+
     imgui.Spacing()
     if anchor_active() then
         note('Hunting around the anchor (see Camp & Home).')

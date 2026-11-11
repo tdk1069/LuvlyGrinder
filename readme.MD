@@ -1,4 +1,4 @@
-# LuvlyGrinder v0.7
+# LuvlyGrinder v0.9
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -13,9 +13,10 @@ A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls t
 
 1. Type `/lg` to show or hide the window.
 2. Stand near the monsters you want to grind.
-3. In section 1, tick the names you want to hunt.
-4. In section 2, choose your **Pull method**. It starts on Melee, which works for any class.
-5. Check the other sections if you like, then tick **Enabled**.
+3. The window has a menu down the left: **Monsters**, **Pull**, **Resting**, **Combat** and **Camp & Home**. Pick a page and its settings appear on the right.
+4. On **Monsters**, tick the names you want to hunt. Ticked names stay in the list even when they're out of range, so you can untick them. **Clear all ticks** empties the list, and **Add by name** ticks a monster before it's in range.
+5. On **Pull**, choose your **Pull method**. It starts on Melee, which works for any class.
+6. Look at the other pages if you like, then tick **Enabled** at the top. Enabled, the state and the current target are always visible there.
 
 To stop, untick **Enabled**.
 
@@ -37,6 +38,7 @@ Scan, then run to pull range (or straight up to the monster in Melee mode), stop
 - If someone steals your target mid-fight, it drops it and moves on.
 - Monsters already attacking you or your party are fought first, even ones you didn't tick.
 - If something attacks you while you're resting, the bot stands up and defends.
+- It notices ranged attackers (casters and archers) from outside your scan radius: anything that has claimed you, is targeting you or a party member, or is engaged while you're losing HP. It runs up to the attacker and fights it.
 
 ## Settings
 
