@@ -1,4 +1,4 @@
-# LuvlyGrinder v1.0
+# LuvlyGrinder v1.1
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -29,6 +29,7 @@ To stop, untick **Enabled**.
 | `/lg stop` | Turn the bot off |
 | `/lg anchor` | Set the home-spot anchor at your position |
 | `/lg calibrate` | Re-detect how the bot walks to a spot |
+| `/lg axes` | Optional: check the built-in map axes against the game (prints a match or mismatch) |
 | `/lg route rec <name>` | Start recording a route |
 | `/lg route point` | Add a point to the route being recorded |
 | `/lg route stop` | Stop recording and save the route |
@@ -74,7 +75,6 @@ All settings save automatically for each character. Enabled does not save (the b
 - Don't touch the movement keys while it runs, as manual movement cancels auto-run.
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
-- Setting the anchor needs a few NPCs or monsters in view, because the bot uses them to work out which way the map axes run.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
 
 ## Routes
@@ -90,6 +90,5 @@ All settings save automatically for each character. Enabled does not save (the b
 Notes:
 - A route belongs to the zone where you recorded it.
 - Routes replace the home spot while **Follow a route** is on.
-- Recording needs a few NPCs or monsters in view, so the bot can work out the map axes.
 - Walking a route uses the same walking method as returning to the anchor. The first time, it tries a few ways and remembers the one that works.
 - If a leg of the route is blocked, the bot says so in chat and pauses the route for a minute.
