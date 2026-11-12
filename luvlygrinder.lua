@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '1.0'
+addon.version = '1.2'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -68,12 +68,16 @@ if cfg.home_zone ~= 0 then anchor = { x = cfg.home_x, z = cfg.home_b, zone = cfg
 local THREAT_RANGE = 50   -- how far away an attacker can be and still be noticed (entity data goes stale past this)
 local hurt_until, last_hpp = 0, 100   -- 'we just lost HP' window, used to spot unseen attackers
 local party_idx, my_claim_id = {}, 0  -- party members' entity indices / our claim id (set by party_ids)
-local ground_b = nil      -- second ground axis: 'Y' | 'Z' (detected, see detect_axes)
+-- Ground axes are X and Y; Z is height. Ashita stores positions X, Z, Y, and Windower's packet
+-- definitions use the same order (their Mog House furniture packet has X 0..18, Z = height
+-- level, Y 0..23). `/lg axes` re-checks this against the game's own distances if you doubt it.
+local ground_b = 'Y'
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
 local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
 local ANCHOR_TOL = 5      -- 'close enough' to the anchor, in yalms (rough is fine)
 local WP_TOL = 3          -- 'reached' a route point, in yalms
 local last_shot = 0       -- ranged mode: time of the last shot/cast
+local faced = { idx = nil, t = 0 }   -- last entity we ran toward (running at it turns us to face it)
 local rec = nil           -- route recording in progress: { name, pts }
 local route_giveup = 0    -- os.clock() until which route patrolling is paused (couldn't walk it)
 local ps = { name = nil, idx = 1, dir = 1 }   -- patrol progress: current point, direction
@@ -125,7 +129,7 @@ local function move_to(i)
         local ok, r = pcall(function() return af:GetIsAutoRunning() end)
         if ok and (r == 0 or r == false) then following = false end
     end
-    if following and follow_goal == i then return true end
+    if following and follow_goal == i then faced.idx, faced.t = i, os.clock(); return true end
 
     af:SetTargetIndex(i)
     af:SetTargetServerId(sid)
@@ -134,7 +138,13 @@ local function move_to(i)
     af:SetIsAutoRunning(1)
     following = true
     follow_goal = i
+    faced.idx, faced.t = i, os.clock()
     return true
+end
+
+-- Are we (probably) facing entity i? True if we ran toward it a moment ago.
+local function is_faced(i, now)
+    return faced.idx == i and now - faced.t < 8
 end
 
 local function stop_all()
@@ -215,14 +225,14 @@ local function hpos(i)
     return mm():GetEntity():GetLocalPositionX(i), get_b(i)
 end
 
-local function detect_axes()
-    if ground_b then return end
+-- Report only: does (X, Y) or (X, Z) best match the game's own distance-to-player numbers?
+local function check_axes()
     local ent, me = mm():GetEntity(), my_index()
     if me == 0 then return end
     local mx, my_, mz = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me), ent:GetLocalPositionZ(me)
     local errY, errZ, n = 0, 0, 0
     for i = 1, 0x3FF do
-        if i ~= me and n < 15 then
+        if i ~= me and n < 25 then
             local nm = ent:GetName(i)
             local r = math.sqrt(ent:GetDistance(i))
             if nm and nm ~= '' and r > 2 and r < 45 then
@@ -235,20 +245,18 @@ local function detect_axes()
             end
         end
     end
-    if n >= 3 then
-        ground_b = (errZ < errY) and 'Z' or 'Y'
-        say(string.format('Ground axes: X + %s (checked %d entities).', ground_b, n))
+    if n < 3 then
+        say('Axis check: need a few NPCs/monsters in view. Try again near some.')
+        return
     end
+    local fit = (errZ < errY) and 'Z' or 'Y'
+    say(string.format('Axis check (%d entities): X+Y off by %.1f, X+Z off by %.1f. Built-in: X+%s - %s.',
+        n, errY / n, errZ / n, ground_b, fit == ground_b and 'matches' or 'MISMATCH, please report this'))
 end
 
 local function set_anchor()
     local me = my_index()
     if me == 0 then return end
-    detect_axes()
-    if not ground_b then
-        say("Can't tell the map axes yet (need a few NPCs/monsters in view). Try again in a moment.")
-        return
-    end
     local x, b = hpos(me)
     anchor = { x = x, z = b, zone = my_zone() }
     cfg.home_x, cfg.home_b, cfg.home_zone = x, b, anchor.zone
@@ -287,11 +295,6 @@ local function rec_point()
 end
 
 local function rec_start(name)
-    detect_axes()
-    if ground_b == nil then
-        say("Can't tell the map axes yet (need a few NPCs/monsters in view). Try again in a moment.")
-        return
-    end
     if running then stop_all() end
     name = (name or ''):gsub('^%s+', ''):gsub('%s+$', '')
     if name == '' then name = 'Route ' .. (#cfg.routes + 1) end
@@ -745,7 +748,6 @@ local function tick()
     local pty, ent = mm():GetParty(), mm():GetEntity()
     local me = pty:GetMemberTargetIndex(0)
     if me == 0 then return end
-    detect_axes()
 
     local mystat = ent:GetStatus(me)           -- 0 idle, 1 engaged, 33 resting
     local hpp, mpp = pty:GetMemberHPPercent(0), pty:GetMemberMPPercent(0)
@@ -929,6 +931,10 @@ local function tick()
         end
         if d <= cfg.pull_range then
             if following then stop_move(); return end   -- let the run actually stop before casting
+            if not is_faced(tgt, now) then              -- spells/ranged need us facing it ("Unable to see" otherwise)
+                move_to(tgt)                            -- a brief run toward it turns us; the next tick stops again
+                return
+            end
             set_target(tgt)
             cmd(cfg.pull_mode == 2 and '/ra <t>' or cfg.pull_cmd)
             pulls = pulls + 1
@@ -955,6 +961,10 @@ local function tick()
                 if d <= cfg.ranged_dist then stop_move() end
             elseif d > cfg.ranged_dist + 3 then
                 move_to(tgt)
+            end
+            if not following and d <= cfg.ranged_dist + 3 and not is_faced(tgt, now) then
+                move_to(tgt)                            -- turn to face it before shooting/casting
+                return
             end
             use_abilities(now, true)
             if not following and d <= cfg.ranged_dist + 3
@@ -1271,7 +1281,7 @@ local function page_camp()
         slider('Hunt radius around anchor', 'leash_radius', 5, 60)
         if imgui.Button('Set anchor here') then set_anchor() end
         imgui.SameLine()
-        if imgui.Button('Re-detect walking') then cfg.walk_method = 0; ground_b = nil; mark_dirty() end
+        if imgui.Button('Re-detect walking') then cfg.walk_method = 0; mark_dirty() end
         if anchor and anchor.zone == my_zone() then
             local me = my_index()
             imgui.Text(string.format('Anchor is %.0f yalms away', me ~= 0 and anchor_dist(me) or 0))
@@ -1463,8 +1473,10 @@ ashita.events.register('command', 'lg_command', function(e)
         elseif act == 'stop' or act == 'save' then rec_stop(true)
         elseif act == 'cancel' then rec_stop(false)
         else say('/lg route rec <name> | point | stop | cancel') end
+    elseif sub == 'axes' then
+        check_axes()
     elseif sub == 'calibrate' then
-        cfg.walk_method = 0; ground_b = nil; mark_dirty()
+        cfg.walk_method = 0; mark_dirty()
         say('Will re-detect how to walk home next time.')
     else
         ui_open[1] = not ui_open[1]
