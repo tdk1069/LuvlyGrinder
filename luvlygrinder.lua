@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '0.9'
+addon.version = '1.0'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -35,6 +35,18 @@ local defaults = T{
     home_b      = 0,                   -- second ground axis (see hpos)
     home_zone   = 0,                   -- 0 = no anchor set
     walk_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
+    combat_style = 1,                  -- 1 = melee, 2 = ranged
+    ranged_kind = 1,                   -- 1 = ranged attack (/ra), 2 = spell/ability command
+    ranged_cmd  = '/ma "Stone" <t>',
+    ranged_dist = 12,                  -- stand this far from the mob and shoot/cast
+    ranged_delay = 3,                  -- seconds between shots/casts
+    ammo_on     = true,                -- re-equip ammo when the slot runs empty (/ra only)
+    ammo_name   = '',                  -- blank = the ammo that was equipped before
+    route_on    = false,               -- patrol a recorded route instead of hunting mob to mob
+    route_name  = '',
+    route_radius = 15,                 -- fight monsters this close to us while patrolling
+    route_step  = 4,                   -- recording: add a point every this many yalms
+    routes      = T{},                 -- list of { name, zone, ending = 'reverse'|'loop', points = { {x, b}, ... } }
     camp_mode   = false,               -- don't pull: stay at camp, fight what the party pulls or what attacks us
     watch_on    = false,               -- wait while a watched party member (the healer) is low on MP
     watch_name  = '',
@@ -60,6 +72,11 @@ local ground_b = nil      -- second ground axis: 'Y' | 'Z' (detected, see detect
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
 local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
 local ANCHOR_TOL = 5      -- 'close enough' to the anchor, in yalms (rough is fine)
+local WP_TOL = 3          -- 'reached' a route point, in yalms
+local last_shot = 0       -- ranged mode: time of the last shot/cast
+local rec = nil           -- route recording in progress: { name, pts }
+local route_giveup = 0    -- os.clock() until which route patrolling is paused (couldn't walk it)
+local ps = { name = nil, idx = 1, dir = 1 }   -- patrol progress: current point, direction
 
 local state    = 'idle'   -- idle | return | rest | stand | approach | pull | fight
 local tgt      = nil      -- current target index
@@ -180,7 +197,7 @@ local function my_zone()  return mm():GetParty():GetMemberZone(0) end
 local function my_index() return mm():GetParty():GetMemberTargetIndex(0) end
 
 local function anchor_active()
-    return cfg.leash_on and anchor ~= nil and ground_b ~= nil and anchor.zone == my_zone() and os.clock() >= anchor_giveup
+    return cfg.leash_on and not cfg.route_on and anchor ~= nil and ground_b ~= nil and anchor.zone == my_zone() and os.clock() >= anchor_giveup
 end
 
 -- Ground position. Ashita's entity position is stored X, Z, Y: X and Y are the ground
@@ -247,6 +264,101 @@ local function anchor_dist(i)
     return math.sqrt(dx * dx + dz * dz)
 end
 
+-- Routes: record points as you walk, patrol them later --------------------------------
+local function find_route(name)
+    for _, r in ipairs(cfg.routes) do
+        if r.name == name then return r end
+    end
+    return nil
+end
+
+local function active_route()
+    if not cfg.route_on or ground_b == nil or os.clock() < route_giveup then return nil end
+    local r = find_route(cfg.route_name)
+    if r and r.points and #r.points >= 1 and r.zone == my_zone() then return r end
+    return nil
+end
+
+local function rec_point()
+    local me = my_index()
+    if not rec or me == 0 then return end
+    local x, b = hpos(me)
+    rec.pts[#rec.pts + 1] = { x, b }
+end
+
+local function rec_start(name)
+    detect_axes()
+    if ground_b == nil then
+        say("Can't tell the map axes yet (need a few NPCs/monsters in view). Try again in a moment.")
+        return
+    end
+    if running then stop_all() end
+    name = (name or ''):gsub('^%s+', ''):gsub('%s+$', '')
+    if name == '' then name = 'Route ' .. (#cfg.routes + 1) end
+    rec = { name = name, pts = {} }
+    rec_point()
+    say('Recording "' .. name .. '". Walk the route, then press Stop & save.')
+end
+
+local function rec_tick()   -- called a few times a second
+    if not rec then return end
+    local me = my_index()
+    if me == 0 then return end
+    local x, b = hpos(me)
+    local last = rec.pts[#rec.pts]
+    if not last then rec.pts[1] = { x, b }; return end
+    local dx, db = x - last[1], b - last[2]
+    if dx * dx + db * db >= cfg.route_step * cfg.route_step then rec.pts[#rec.pts + 1] = { x, b } end
+end
+
+local function rec_stop(save)
+    if not rec then return end
+    local r = rec
+    rec = nil
+    if not save then say('Recording discarded.'); return end
+    if #r.pts < 2 then say('A route needs at least 2 points. Discarded.'); return end
+    local entry = { name = r.name, zone = my_zone(), ending = 'reverse', points = r.pts }
+    local at
+    for i, e in ipairs(cfg.routes) do if e.name == r.name then at = i end end
+    if at then entry.ending = cfg.routes[at].ending or 'reverse'; cfg.routes[at] = entry
+    else cfg.routes[#cfg.routes + 1] = entry end
+    cfg.route_name = r.name
+    mark_dirty()
+    say(string.format('Saved route "%s" (%d points).', r.name, #r.pts))
+end
+
+local function advance_route(r)
+    local n = #r.points
+    if n <= 1 then ps.idx = 1; return end
+    if r.ending == 'loop' then
+        ps.idx = ps.idx % n + 1                -- after the last point, straight back to the first
+    else                                       -- 'reverse': run it backwards at either end
+        local nxt = ps.idx + ps.dir
+        if nxt > n then ps.dir = -1; nxt = n - 1
+        elseif nxt < 1 then ps.dir = 1; nxt = 2 end
+        ps.idx = nxt
+    end
+end
+
+local function begin_patrol(r, me)
+    local cx, cb = hpos(me)
+    local best, bd
+    for i, p in ipairs(r.points) do
+        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
+        if not bd or d < bd then best, bd = i, d end
+    end
+    if ps.name ~= r.name or not r.points[ps.idx] then
+        ps.name, ps.idx, ps.dir = r.name, best, 1          -- fresh start: nearest point
+    else
+        -- resuming after a fight: carry on to the point we were heading for,
+        -- unless the fight left us much closer to a different one
+        local p = r.points[ps.idx]
+        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
+        if d > bd + 25 then ps.idx = best end
+    end
+    ret = { d = nil, t = os.clock(), fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
+end
+
 -- Walking to a map point -------------------------------------------------------------
 -- The game only auto-follows *entities*, but per the Ashita SDK the auto-follow struct
 -- also allows "auto-running in a direction" (a delta vector + the auto-run flag, with no
@@ -262,7 +374,7 @@ local YAW = { {-1, 0}, {1, 0}, {-1, math.pi / 2}, {1, math.pi / 2},
               {-1, -math.pi / 2}, {1, -math.pi / 2}, {-1, math.pi}, {1, math.pi} }
 local LAST_RUNG = 11
 
-local function find_landmark()
+local function find_landmark(tx, tb)
     local ent, best, bd = mm():GetEntity(), nil, nil
     for i = 1, 0x3FF do
         local f = ent:GetSpawnFlags(i)
@@ -271,27 +383,28 @@ local function find_landmark()
             local ok, rf = pcall(function() return ent:GetRenderFlags0(i) end)
             local visible = not (ok and type(rf) == 'number' and bit.band(rf, 0x200) == 0)
             if n and n ~= '' and visible then
-                local d = anchor_dist(i)
-                if d and d <= 20 and (not bd or d < bd) then best, bd = i, d end
+                local x, b = hpos(i)
+                local d = math.sqrt((x - tx) ^ 2 + (b - tb) ^ 2)
+                if d <= 20 and (not bd or d < bd) then best, bd = i, d end
             end
         end
     end
     return best
 end
 
--- Drive toward the anchor with the given method; false if that method can't be used.
-local function drive_to_anchor(rung, me)
+-- Drive toward the map point (tx, tb) with the given method; false if it can't be used.
+local function drive_to_point(rung, me, tx, tb)
     local ent, af = mm():GetEntity(), mm():GetAutoFollow()
     if af == nil then return false end
 
     if rung == LAST_RUNG then
-        if not ret.lm then ret.lm = find_landmark() end
+        if not ret.lm then ret.lm = find_landmark(tx, tb) end
         if not ret.lm then return false end
         return move_to(ret.lm)
     end
 
     local mx, mb = hpos(me)
-    local dx, db = anchor.x - mx, anchor.z - mb
+    local dx, db = tx - mx, tb - mb
     local ok
     if rung <= 2 then
         -- which delta field carries the second ground axis?
@@ -322,6 +435,57 @@ local function drive_to_anchor(rung, me)
     return true
 end
 
+-- One step of walking to (tx, tb). Returns 'moving', or 'failed' plus a message.
+-- Uses `ret` for progress sampling and method calibration; set `ret.d = nil` whenever
+-- the destination changes so the progress check starts afresh.
+local function walk_step(tx, tb, me, now)
+    local calibrating = cfg.walk_method == 0
+    local function next_rung()
+        stop_move()
+        ret.rung, ret.good, ret.d, ret.t, ret.lm = ret.rung + 1, 0, nil, now, nil
+        return ret.rung > LAST_RUNG
+    end
+    local NOWAY = "None of the ways to walk there worked."
+
+    -- Are we really heading for the target? Compare where we actually moved with the
+    -- straight line to it (so half-working methods don't pass as working).
+    local cx, cb = hpos(me)
+    if ret.d == nil then
+        ret.d, ret.t, ret.px, ret.pb = 0, now, cx, cb
+    elseif now - ret.t >= 1.5 then
+        local mvx, mvb = cx - ret.px, cb - ret.pb
+        local mv = math.sqrt(mvx * mvx + mvb * mvb)
+        local gx, gb = tx - ret.px, tb - ret.pb
+        local gl = math.sqrt(gx * gx + gb * gb)
+        local aligned = gl < 2 or (mv >= 2 and (mvx * gx + mvb * gb) / (mv * gl) >= 0.9)
+        if aligned then
+            ret.fails = 0
+            ret.good = ret.good + 1
+            if calibrating and ret.good >= 2 then
+                cfg.walk_method = ret.rung
+                mark_dirty()
+                say('Found a way to walk (method ' .. ret.rung .. '); remembered.')
+            end
+        elseif calibrating then
+            if next_rung() then return 'failed', NOWAY end
+        else
+            ret.fails = ret.fails + 1
+            if ret.fails >= 3 then return 'failed', "Can't get there (blocked?)." end
+        end
+        ret.d, ret.t, ret.px, ret.pb = 0, now, cx, cb
+    end
+
+    local rung = calibrating and ret.rung or cfg.walk_method
+    if not drive_to_point(rung, me, tx, tb) then
+        if calibrating then
+            if next_rung() then return 'failed', NOWAY end
+        else
+            return 'failed', 'That way of walking stopped working (try /lg calibrate).'
+        end
+    end
+    return 'moving'
+end
+
 --------------------------------------------------------------------------------
 -- Scanning
 --------------------------------------------------------------------------------
@@ -330,6 +494,7 @@ local function scan()
     if scan_cache and os.clock() - scan_at < 0.1 then return scan_cache end
     local ent, ids = mm():GetEntity(), party_ids()
     local use_anchor = anchor_active()
+    local reach = (cfg.route_on and active_route()) and cfg.route_radius or cfg.scan_radius
     local groups, cands = {}, {}
     for i = 1, 0x3FF do
         if bit.band(ent:GetSpawnFlags(i), 0x10) ~= 0 and alive(i) then
@@ -343,7 +508,7 @@ local function scan()
                     -- hunt area is a circle around the anchor (plus anything already on us)
                     inside = ad <= cfg.leash_radius
                 else
-                    inside = d <= cfg.scan_radius
+                    inside = d <= reach
                 end
                 -- Anything on us counts at any range (casters!); party claims only nearby.
                 if claim == 'ours' and d <= THREAT_RANGE and (why == 'me' or d <= cfg.scan_radius) then inside = true end
@@ -458,8 +623,8 @@ local function ability_ready(c)
     return true
 end
 
-local function use_abilities(now, mystat)
-    if mystat ~= 1 or following then return end
+local function use_abilities(now, engaged)
+    if not engaged or following then return end
     if now - last_ability < cfg.ability_gap or now - last_ws < 2 then return end
     for _, e in ipairs(cfg.abilities) do
         if e.on and e.cmd and e.cmd ~= '' and now - (ab_last[e.cmd] or 0) >= (e.gap or 0) then
@@ -475,6 +640,93 @@ local function use_abilities(now, mystat)
             end
         end
     end
+end
+
+--------------------------------------------------------------------------------
+-- Ammo: re-equip when the ammo slot runs empty (ranged attack /ra only)
+--------------------------------------------------------------------------------
+local AMMO_SLOT = 3
+local EQUIP_CONTAINERS = { 0, 8, 10, 11, 12, 13, 14, 15, 16 }   -- inventory + wardrobes
+local ammo = { id = nil, name = nil, last = 0, tries = 0 }
+
+local function item_name(id)
+    local ok, it = pcall(function() return AshitaCore:GetResourceManager():GetItemById(id) end)
+    if ok and it and it.Name then
+        local n = it.Name[1]
+        if type(n) == 'string' and n ~= '' then return n end
+    end
+    return nil
+end
+
+local function item_id_by_name(name)
+    local res = AshitaCore:GetResourceManager()
+    for lang = 0, 2 do
+        local ok, it = pcall(function() return res:GetItemByName(name, lang) end)
+        if ok and it and it.Id then return it.Id end
+    end
+    return nil
+end
+
+-- Item id and count in the ammo slot, or nil when it is empty.
+local function equipped_ammo()
+    local inv = mm():GetInventory()
+    local e = inv:GetEquippedItem(AMMO_SLOT)
+    if not e or not e.Index then return nil end
+    local idx = bit.band(e.Index, 0x00FF)
+    if idx == 0 then return nil end
+    local container = bit.rshift(bit.band(e.Index, 0xFF00), 8)
+    local item = inv:GetContainerItem(container, idx)
+    if item and item.Id and item.Id > 0 and item.Id ~= 65535 then return item.Id, item.Count or 0 end
+    return nil
+end
+
+-- How many of an item we carry where /equip can reach it.
+local function count_item(id)
+    local inv, total = mm():GetInventory(), 0
+    for _, c in ipairs(EQUIP_CONTAINERS) do
+        for i = 1, (inv:GetContainerCountMax(c) or 0) do
+            local it = inv:GetContainerItem(c, i)
+            if it and it.Id == id then total = total + (it.Count or 1) end
+        end
+    end
+    return total
+end
+
+-- True when we can shoot now; otherwise sorts out the ammo (equip more, or stop when none left).
+local function ensure_ammo(now)
+    if cfg.ranged_kind ~= 1 or not cfg.ammo_on then return true end
+    local id = equipped_ammo()
+    if id then
+        if id ~= ammo.id then ammo.id, ammo.name = id, item_name(id) end
+        ammo.tries = 0
+        return true
+    end
+    -- the slot is empty: work out what should go in it
+    local name, want = cfg.ammo_name, nil
+    if name ~= '' then want = item_id_by_name(name) else name, want = ammo.name, ammo.id end
+    if not name or not want then
+        if now - ammo.last > 10 then
+            ammo.last = now
+            say('No ammo equipped. Equip some, or type its name on the Attack page.')
+        end
+        return false
+    end
+    if count_item(want) == 0 then
+        say('Out of ' .. name .. '. Stopping.')
+        stop_all()
+        return false
+    end
+    if now - ammo.last >= 3 then
+        ammo.last = now
+        ammo.tries = ammo.tries + 1
+        if ammo.tries > 4 then
+            say("Couldn't equip " .. name .. '. Stopping.')
+            stop_all()
+            return false
+        end
+        cmd('/equip ammo "' .. name .. '"')
+    end
+    return false
 end
 
 --------------------------------------------------------------------------------
@@ -553,49 +805,8 @@ local function tick()
         if ad <= ANCHOR_TOL then stop_move(); set_state('idle'); return end
         if now - t_state > 90 then giveup("Couldn't reach the anchor."); return end
 
-        local calibrating = cfg.walk_method == 0
-        local function next_rung()
-            stop_move()
-            ret.rung, ret.good, ret.d, ret.t, ret.lm = ret.rung + 1, 0, nil, now, nil
-            return ret.rung > LAST_RUNG
-        end
-
-        -- Are we really heading for the anchor? Compare where we actually moved with the
-        -- straight line to the anchor (so half-working methods don't pass as working).
-        local cx, cb = hpos(me)
-        if ret.d == nil then
-            ret.d, ret.t, ret.px, ret.pb = ad, now, cx, cb
-        elseif now - ret.t >= 1.5 then
-            local mvx, mvb = cx - ret.px, cb - ret.pb
-            local mv = math.sqrt(mvx * mvx + mvb * mvb)
-            local tx, tb = anchor.x - ret.px, anchor.z - ret.pb
-            local tl = math.sqrt(tx * tx + tb * tb)
-            local aligned = mv >= 2 and tl > 0 and (mvx * tx + mvb * tb) / (mv * tl) >= 0.9
-            if aligned then
-                ret.fails = 0
-                ret.good = ret.good + 1
-                if calibrating and ret.good >= 2 then
-                    cfg.walk_method = ret.rung
-                    mark_dirty()
-                    say('Found a way home (method ' .. ret.rung .. '); remembered.')
-                end
-            elseif calibrating then
-                if next_rung() then giveup("None of the ways to walk home worked."); return end
-            else
-                ret.fails = ret.fails + 1
-                if ret.fails >= 3 then giveup("Can't get back to the anchor (blocked?)."); return end
-            end
-            ret.d, ret.t, ret.px, ret.pb = ad, now, cx, cb
-        end
-
-        local rung = calibrating and ret.rung or cfg.walk_method
-        if not drive_to_anchor(rung, me) then
-            if calibrating then
-                if next_rung() then giveup("None of the ways to walk home worked."); return end
-            else
-                giveup("That way of walking home stopped working (try /lg calibrate).")
-            end
-        end
+        local st, msg = walk_step(anchor.x, anchor.z, me, now)
+        if st == 'failed' then giveup(msg) end
         return
     end
 
@@ -634,7 +845,50 @@ local function tick()
         tgt = t
         if tgt then
             pulls = 0
-            if cfg.pull_mode == 3 or tclaim == 'ours' then face_next = 0; set_state('fight') else set_state('approach') end
+            if cfg.pull_mode == 3 or tclaim == 'ours' or cfg.combat_style == 2 then
+                face_next = 0
+                set_state('fight')
+            else
+                set_state('approach')
+            end
+            return
+        end
+
+        -- Nothing to hunt right now: walk the route, if one is set.
+        local r = active_route()
+        if r then
+            if mystat == 1 then                -- still flagged as engaged after a kill
+                if now - last_attack > 1 then cmd('/attack off'); last_attack = now end
+                return
+            end
+            begin_patrol(r, me)
+            set_state('patrol')
+        end
+        return
+    end
+
+    -- Patrolling a route: walk the points, break off for anything worth fighting ------------
+    if state == 'patrol' then
+        local r = active_route()
+        if not r or pick_target() or need_rest or waiting then
+            set_state('idle')                  -- idle decides: fight, rest, or carry on later
+            return
+        end
+        local p = r.points[ps.idx]
+        local cx, cb = hpos(me)
+        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
+        if d <= WP_TOL then
+            if #r.points <= 1 then stop_move(); return end     -- a single point is just a spot to wait at
+            advance_route(r)
+            ret.d, ret.lm = nil, nil
+            p = r.points[ps.idx]
+        end
+        local st, msg = walk_step(p[1], p[2], me, now)
+        if st == 'failed' then
+            route_giveup = now + 60
+            stop_move()
+            say(msg .. ' Pausing the route for a minute.')
+            set_state('idle')
         end
         return
     end
@@ -695,6 +949,26 @@ local function tick()
         if claim == 'free' and mystat ~= 1 and (need_rest or waiting) then   -- melee mode: HP dipped on the way in
             stop_move(); tgt = nil; set_state('idle'); return
         end
+        -- Ranged style: close to shooting distance, then shoot or cast on repeat. Never melee.
+        if cfg.combat_style == 2 then
+            if following then
+                if d <= cfg.ranged_dist then stop_move() end
+            elseif d > cfg.ranged_dist + 3 then
+                move_to(tgt)
+            end
+            use_abilities(now, true)
+            if not following and d <= cfg.ranged_dist + 3
+               and now - last_shot >= cfg.ranged_delay and now - last_ability > 1.5 then
+                local c = cfg.ranged_kind == 1 and '/ra <t>' or cfg.ranged_cmd
+                if ensure_ammo(now) and (cfg.ranged_kind == 1 or ability_ready(c)) then
+                    set_target(tgt)
+                    cmd(c)
+                    last_shot = now
+                end
+            end
+            return
+        end
+
         -- Melee mode: run up first, then engage (don't engage from across the room).
         if mystat ~= 1 and now - last_attack > 2 and d <= cfg.melee_range + 2 then
             set_target(tgt)
@@ -714,7 +988,7 @@ local function tick()
         end
 
         -- Weapon skill ------------------------------------------------------------
-        use_abilities(now, mystat)
+        use_abilities(now, mystat == 1 or cfg.combat_style == 2)
 
         if cfg.ws_on and mystat == 1 and not following and d <= cfg.melee_range + 1
            and now - last_ability > 1.5
@@ -864,23 +1138,63 @@ local function page_monsters()
     imgui.Spacing()
     if anchor_active() then
         note('Hunting around the anchor (see Camp & Home).')
+    elseif cfg.route_on then
+        note('Hunting along the route (see Routes).')
     else
         slider('Scan radius', 'scan_radius', 5, 50)
     end
 end
 
-local function page_pull()
-    heading('How to pull')
-    if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
-        for i, m in ipairs(PULL_MODES) do
-            if imgui.Selectable(m[1], cfg.pull_mode == i) then cfg.pull_mode = i; mark_dirty() end
+local STYLES = { 'Melee', 'Ranged' }
+local RANGED_KINDS = { 'Ranged attack (/ra)', 'Spell / ability' }
+
+local function page_attack()
+    heading('Attack')
+    if imgui.BeginCombo('Fighting style', STYLES[cfg.combat_style]) then
+        for i, nm in ipairs(STYLES) do
+            if imgui.Selectable(nm, cfg.combat_style == i) then cfg.combat_style = i; mark_dirty() end
         end
         imgui.EndCombo()
     end
-    note(PULL_MODES[cfg.pull_mode][2])
     imgui.Spacing()
-    if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
-    if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
+
+    if cfg.combat_style == 2 then
+        note('Shoots or casts from a distance and never melees.')
+        imgui.Spacing()
+        if imgui.BeginCombo('Attack with', RANGED_KINDS[cfg.ranged_kind]) then
+            for i, nm in ipairs(RANGED_KINDS) do
+                if imgui.Selectable(nm, cfg.ranged_kind == i) then cfg.ranged_kind = i; mark_dirty() end
+            end
+            imgui.EndCombo()
+        end
+        if cfg.ranged_kind == 2 then textbox('Command', 'ranged_cmd') end
+        slider('Attack from (yalms)', 'ranged_dist', 5, 24)
+        slider('Seconds between attacks', 'ranged_delay', 1, 10)
+        if cfg.ranged_kind == 1 then
+            subheading('Ammo')
+            if check('Re-equip ammo when it runs out', 'ammo_on') then
+                textbox('Ammo to equip', 'ammo_name')
+                note('Blank = the same ammo that was equipped before.')
+                local ok, id, count = pcall(equipped_ammo)
+                if ok and id then
+                    imgui.Text(string.format('Equipped: %s x%d', item_name(id) or ('#' .. id), count or 0))
+                else
+                    note('No ammo equipped right now.')
+                end
+            end
+        end
+    else
+        if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
+            for i, m in ipairs(PULL_MODES) do
+                if imgui.Selectable(m[1], cfg.pull_mode == i) then cfg.pull_mode = i; mark_dirty() end
+            end
+            imgui.EndCombo()
+        end
+        note(PULL_MODES[cfg.pull_mode][2])
+        imgui.Spacing()
+        if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
+        if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
+    end
 end
 
 local function page_resting()
@@ -968,12 +1282,74 @@ local function page_camp()
     end
 end
 
+local new_route = { '' }
+local END_LABELS = { reverse = 'Run it backwards', loop = 'Loop (last point to first)' }
+
+local function page_routes()
+    heading('Routes')
+    if rec then
+        imgui.TextColored(C.accent, string.format('Recording "%s"  -  %d points', rec.name, #rec.pts))
+        note('Walk the route yourself. A point is added every few yalms.')
+        imgui.Spacing()
+        if imgui.Button('Add point here') then rec_point() end
+        imgui.SameLine()
+        if imgui.Button('Stop & save') then rec_stop(true) end
+        imgui.SameLine()
+        if imgui.Button('Cancel') then rec_stop(false) end
+        return
+    end
+
+    note('Patrol a recorded route and fight what you meet, instead of hunting mob to mob.')
+    imgui.Spacing()
+    check('Follow a route', 'route_on')
+    if cfg.route_on then note('While on, the route replaces the home spot.') end
+
+    local cur = cfg.route_name ~= '' and cfg.route_name or '(none)'
+    if imgui.BeginCombo('Route', cur) then
+        for _, r in ipairs(cfg.routes) do
+            if imgui.Selectable(string.format('%s  (%d points)###rt_%s', r.name, #r.points, r.name), r.name == cfg.route_name) then
+                cfg.route_name = r.name
+                mark_dirty()
+            end
+        end
+        imgui.EndCombo()
+    end
+
+    local r = find_route(cfg.route_name)
+    if r then
+        local e = r.ending or 'reverse'
+        if imgui.BeginCombo('At the end', END_LABELS[e]) then
+            for _, k in ipairs({ 'reverse', 'loop' }) do
+                if imgui.Selectable(END_LABELS[k], e == k) then r.ending = k; mark_dirty() end
+            end
+            imgui.EndCombo()
+        end
+        if r.zone ~= my_zone() then note('This route was recorded in another zone.') end
+        if imgui.Button('Delete route') then
+            for i, x in ipairs(cfg.routes) do if x == r then table.remove(cfg.routes, i) break end end
+            cfg.route_name = ''
+            mark_dirty()
+        end
+    end
+    imgui.Spacing()
+    slider('Fight monsters within (yalms)', 'route_radius', 5, 40)
+
+    subheading('Record a new route')
+    note('Stand where it starts, press Start, then walk the route.')
+    imgui.InputText('Name###rtname', new_route, 48)
+    imgui.SameLine()
+    if imgui.Button('Start recording') then rec_start(new_route[1]); new_route[1] = '' end
+    slider('Add a point every (yalms)', 'route_step', 2, 12)
+    if state == 'patrol' and ps.idx then note('Heading for point ' .. ps.idx .. ' of the route.') end
+end
+
 local CATEGORIES = {
     { 'Monsters',    page_monsters },
-    { 'Pull',        page_pull },
+    { 'Attack',      page_attack },
     { 'Resting',     page_resting },
     { 'Combat',      page_combat },
     { 'Camp & Home', page_camp },
+    { 'Routes',      page_routes },
 }
 local selected_cat = 1
 local SIDEBAR_W = 150
@@ -1010,7 +1386,11 @@ local function draw_ui()
         -- Always-visible status strip
         local en = { running }
         if imgui.Checkbox('Enabled', en) then
-            if en[1] then running = true else stop_all() end
+            if en[1] then
+                if rec then say('Finish or cancel the route recording first.') else running = true end
+            else
+                stop_all()
+            end
         end
         imgui.SameLine()
         imgui.TextColored(C.accent, 'State: ' .. state)
@@ -1019,6 +1399,7 @@ local function draw_ui()
             imgui.Text(string.format('   Target: %s (%.1fy)', mm():GetEntity():GetName(tgt), dist(tgt)))
         end
         if hold then imgui.TextColored(C.muted, 'Waiting for ' .. cfg.watch_name .. ' to recover MP...') end
+        if rec then imgui.TextColored(C.accent, string.format('Recording route "%s" (%d points)', rec.name, #rec.pts)) end
         imgui.Separator()
         imgui.Spacing()
 
@@ -1052,6 +1433,7 @@ ashita.events.register('d3d_present', 'lg_present', function()
     if now - last_tick > 0.25 then
         last_tick = now
         tick()
+        rec_tick()
     end
     draw_ui()
     if dirty_at and now - dirty_at > 1 then   -- save once you stop fiddling
@@ -1066,11 +1448,21 @@ ashita.events.register('command', 'lg_command', function(e)
     e.blocked = true
     local sub = (args[2] or ''):lower()
     if sub == 'start' then
-        running = true
+        if rec then say('Finish or cancel the route recording first.') else running = true end
     elseif sub == 'stop' then
         stop_all()
     elseif sub == 'anchor' then
         set_anchor()
+    elseif sub == 'route' then
+        local act = (args[3] or ''):lower()
+        if act == 'rec' or act == 'record' then
+            local parts = {}
+            for i = 4, #args do parts[#parts + 1] = args[i] end
+            rec_start(table.concat(parts, ' '))
+        elseif act == 'point' then rec_point()
+        elseif act == 'stop' or act == 'save' then rec_stop(true)
+        elseif act == 'cancel' then rec_stop(false)
+        else say('/lg route rec <name> | point | stop | cancel') end
     elseif sub == 'calibrate' then
         cfg.walk_method = 0; ground_b = nil; mark_dirty()
         say('Will re-detect how to walk home next time.')

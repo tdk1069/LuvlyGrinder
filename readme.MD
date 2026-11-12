@@ -1,4 +1,4 @@
-# LuvlyGrinder v0.9
+# LuvlyGrinder v1.0
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -13,9 +13,9 @@ A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls t
 
 1. Type `/lg` to show or hide the window.
 2. Stand near the monsters you want to grind.
-3. The window has a menu down the left: **Monsters**, **Pull**, **Resting**, **Combat** and **Camp & Home**. Pick a page and its settings appear on the right.
+3. The window has a menu down the left: **Monsters**, **Attack**, **Resting**, **Combat**, **Camp & Home** and **Routes**. Pick a page and its settings appear on the right.
 4. On **Monsters**, tick the names you want to hunt. Ticked names stay in the list even when they're out of range, so you can untick them. **Clear all ticks** empties the list, and **Add by name** ticks a monster before it's in range.
-5. On **Pull**, choose your **Pull method**. It starts on Melee, which works for any class.
+5. On **Attack**, choose **Melee** or **Ranged**. Melee starts with the pull method set to Melee (just run up), which works for any class.
 6. Look at the other pages if you like, then tick **Enabled** at the top. Enabled, the state and the current target are always visible there.
 
 To stop, untick **Enabled**.
@@ -28,7 +28,11 @@ To stop, untick **Enabled**.
 | `/lg start` | Turn the bot on |
 | `/lg stop` | Turn the bot off |
 | `/lg anchor` | Set the home-spot anchor at your position |
-| `/lg calibrate` | Re-detect how the bot walks back to the anchor |
+| `/lg calibrate` | Re-detect how the bot walks to a spot |
+| `/lg route rec <name>` | Start recording a route |
+| `/lg route point` | Add a point to the route being recorded |
+| `/lg route stop` | Stop recording and save the route |
+| `/lg route cancel` | Throw the recording away |
 
 ## What the bot does
 
@@ -46,11 +50,15 @@ All settings save automatically for each character. Enabled does not save (the b
 
 - **Scan radius**: how far away to look for monsters.
 - **Pull range**: distance to stop and cast the pull.
-- **Pull method**: how to start a fight.
+- **Fighting style**: Melee or Ranged. Ranged is described below.
+- **Pull method** (Melee style): how to start a fight.
   - *Spell / ability*: cast from range. Set the **Pull command**, for example `/ma "Stone" <t>`.
   - *Ranged attack*: pulls with `/ra`.
   - *Melee (run up)*: no pull, it just runs up and attacks. Works for any class.
 - **Pull from**: how far away to stop for a spell or ranged pull.
+- **Ranged style**: the bot walks to your chosen distance, then shoots or casts on repeat and never melees. **Attack with** is either a ranged attack (`/ra`) or a spell or ability command such as `/ma "Stone" <t>`. **Attack from** is the distance it stands at, and **Seconds between attacks** is the gap between shots (raise it for slow casts).
+- **Ammo** (ranged attack only): tick **Re-equip ammo when it runs out**. When the ammo slot empties, the bot equips more with `/equip ammo "Name"`, using the ammo that was equipped before, or the name you type. It looks in your inventory and wardrobes. If there's none left, it says so in chat and stops. Ammo in a Mog Satchel or Sack can't be equipped, so keep it in your inventory or a wardrobe.
+- **Routes**: record a path, then let the bot patrol it and fight what it meets, instead of running mob to mob. See the next section.
 - **Rest below HP%**: don't start a new fight below this.
 - **Rest until HP%**: stop resting at this.
 - **Also rest on MP**: the same idea for MP.
@@ -68,3 +76,20 @@ All settings save automatically for each character. Enabled does not save (the b
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - Setting the anchor needs a few NPCs or monsters in view, because the bot uses them to work out which way the map axes run.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## Routes
+
+1. Go to the **Routes** page. Stand where the route begins, type a name, and press **Start recording**.
+2. Walk the route yourself. A point is added every few yalms (set it with **Add a point every**). Press **Add point here** to drop an extra point at a corner.
+3. Press **Stop & save**. You can record as many routes as you like.
+4. Tick **Follow a route**, choose it in the **Route** list, and pick **At the end**:
+   - **Run it backwards**: at the last point, walk the route in reverse, and so on.
+   - **Loop**: at the last point, walk straight back to the first.
+5. Turn the bot on. It walks the route. If a monster you ticked comes within **Fight monsters within** of you, it breaks off, fights it, rests if needed, and then carries on to the point it was heading for.
+
+Notes:
+- A route belongs to the zone where you recorded it.
+- Routes replace the home spot while **Follow a route** is on.
+- Recording needs a few NPCs or monsters in view, so the bot can work out the map axes.
+- Walking a route uses the same walking method as returning to the anchor. The first time, it tries a few ways and remembers the one that works.
+- If a leg of the route is blocked, the bot says so in chat and pauses the route for a minute.
