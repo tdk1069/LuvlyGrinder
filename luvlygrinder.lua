@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '1.2'
+addon.version = '1.4'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -34,7 +34,10 @@ local defaults = T{
     home_x      = 0,
     home_b      = 0,                   -- second ground axis (see hpos)
     home_zone   = 0,                   -- 0 = no anchor set
-    walk_method = 0,                   -- how we steer home (0 = not detected yet; auto-detected)
+    home_y      = false,               -- anchor position: all three axes are kept (false = none saved yet)
+    home_h      = false,
+    ground_axis = 'Y',                 -- second ground axis: Y confirmed in-game ('' = learn it from movement)
+    walk_method = 1,                   -- how we steer (1 = known to work; 0 = auto-detect; /lg calibrate resets to 0)
     combat_style = 1,                  -- 1 = melee, 2 = ranged
     ranged_kind = 1,                   -- 1 = ranged attack (/ra), 2 = spell/ability command
     ranged_cmd  = '/ma "Stone" <t>',
@@ -63,15 +66,22 @@ local running  = false    -- bot on/off (never saved; always starts off)
 local ui_open  = { true }
 local mobs     = {}       -- grouped scan results for the UI
 local blacklist = {}      -- [index] = os.clock() expiry
-local anchor   = nil      -- { x, z, zone } (loaded from settings below)
-if cfg.home_zone ~= 0 then anchor = { x = cfg.home_x, z = cfg.home_b, zone = cfg.home_zone } end
+local anchor   = nil      -- { x, y, h, zone } (loaded from settings below); anchor.z = whichever of y / h is ground
 local THREAT_RANGE = 50   -- how far away an attacker can be and still be noticed (entity data goes stale past this)
 local hurt_until, last_hpp = 0, 100   -- 'we just lost HP' window, used to spot unseen attackers
 local party_idx, my_claim_id = {}, 0  -- party members' entity indices / our claim id (set by party_ids)
--- Ground axes are X and Y; Z is height. Ashita stores positions X, Z, Y, and Windower's packet
--- definitions use the same order (their Mog House furniture packet has X 0..18, Z = height
--- level, Y 0..23). `/lg axes` re-checks this against the game's own distances if you doubt it.
-local ground_b = 'Y'
+-- Ground axes: X plus ONE of Y / Z (the other is height). Guessing wrong makes the bot steer
+-- by height, which looks like rapid left/right twitching near a point. So the bot works it out
+-- from your own movement (learn_axes), saves it, and until then routes / the anchor wait.
+-- Routes and the anchor store all three coordinates, so they stay valid either way.
+local ground_b = (cfg.ground_axis == 'Y' or cfg.ground_axis == 'Z') and cfg.ground_axis or nil
+local function make_anchor(x, y, h, zone)
+    return setmetatable({ x = x, y = y, h = h, zone = zone }, { __index = function(t, k)
+        if k == 'z' then return ground_b == 'Z' and rawget(t, 'h') or rawget(t, 'y') end
+    end })
+end
+if cfg.home_zone ~= 0 and cfg.home_y then anchor = make_anchor(cfg.home_x, cfg.home_y, cfg.home_h, cfg.home_zone) end
+local old_warn = 0        -- rate limit for route / axis notices
 local anchor_giveup = 0   -- os.clock() until which we ignore the anchor (couldn't get back to it)
 local ret = { d = nil, t = 0, fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
 local ANCHOR_TOL = 5      -- 'close enough' to the anchor, in yalms (rough is fine)
@@ -80,7 +90,7 @@ local last_shot = 0       -- ranged mode: time of the last shot/cast
 local faced = { idx = nil, t = 0 }   -- last entity we ran toward (running at it turns us to face it)
 local rec = nil           -- route recording in progress: { name, pts }
 local route_giveup = 0    -- os.clock() until which route patrolling is paused (couldn't walk it)
-local ps = { name = nil, idx = 1, dir = 1 }   -- patrol progress: current point, direction
+local ps = { name = nil, idx = 1, dir = 1, best = nil, t_wp = 0, skips = 0 }   -- patrol progress: current point, direction, closest approach, time on this point, consecutive skips
 
 local state    = 'idle'   -- idle | return | rest | stand | approach | pull | fight
 local tgt      = nil      -- current target index
@@ -225,41 +235,61 @@ local function hpos(i)
     return mm():GetEntity():GetLocalPositionX(i), get_b(i)
 end
 
--- Report only: does (X, Y) or (X, Z) best match the game's own distance-to-player numbers?
-local function check_axes()
-    local ent, me = mm():GetEntity(), my_index()
+-- All three raw coordinates (X, Y, Z), and the ground one out of a stored {x, y, h} point.
+local function pos3(i)
+    local ent = mm():GetEntity()
+    return ent:GetLocalPositionX(i), ent:GetLocalPositionY(i), ent:GetLocalPositionZ(i)
+end
+local function pb(p) if ground_b == 'Z' then return p[3] end return p[2] end
+
+-- Learn which of Y / Z is the ground axis from how YOU move. Running on the ground changes
+-- the ground axis a lot and the height axis only a little. (Comparing against other entities'
+-- distances proved unreliable: their data goes stale.) Needs ~30 yalms of running that is not
+-- exactly along the X axis; recording a route is enough. The result is saved.
+local AX = { x = nil, y = nil, h = nil, zone = nil, sy = 0, sh = 0, locked = ground_b ~= nil }
+local function learn_axes()
+    if AX.locked then return end
+    local me = my_index()
     if me == 0 then return end
-    local mx, my_, mz = ent:GetLocalPositionX(me), ent:GetLocalPositionY(me), ent:GetLocalPositionZ(me)
-    local errY, errZ, n = 0, 0, 0
-    for i = 1, 0x3FF do
-        if i ~= me and n < 25 then
-            local nm = ent:GetName(i)
-            local r = math.sqrt(ent:GetDistance(i))
-            if nm and nm ~= '' and r > 2 and r < 45 then
-                local dx = ent:GetLocalPositionX(i) - mx
-                local dy = ent:GetLocalPositionY(i) - my_
-                local dz = ent:GetLocalPositionZ(i) - mz
-                errY = errY + math.abs(math.sqrt(dx * dx + dy * dy) - r)
-                errZ = errZ + math.abs(math.sqrt(dx * dx + dz * dz) - r)
-                n = n + 1
-            end
-        end
+    local x, y, h = pos3(me)
+    local zone = my_zone()
+    local px, py, ph, pz = AX.x, AX.y, AX.h, AX.zone
+    AX.x, AX.y, AX.h, AX.zone = x, y, h, zone
+    if not px or pz ~= zone then return end
+    local dx, dy, dh = x - px, y - py, h - ph
+    local step = math.sqrt(dx * dx + dy * dy + dh * dh)
+    if step < 0.05 or step > 4 then return end          -- standing still, or a jump / teleport
+    AX.sy, AX.sh = AX.sy + math.abs(dy), AX.sh + math.abs(dh)
+    local hi, lo = math.max(AX.sy, AX.sh), math.min(AX.sy, AX.sh)
+    if hi >= 30 and hi >= 3 * lo then
+        ground_b = (AX.sy > AX.sh) and 'Y' or 'Z'
+        cfg.ground_axis = ground_b
+        cfg.walk_method = 0            -- any earlier walking calibration may have used the wrong axis
+        AX.locked = true
+        mark_dirty()
+        say('Learned the ground axes: X + ' .. ground_b .. '. Walking will be re-detected.')
     end
-    if n < 3 then
-        say('Axis check: need a few NPCs/monsters in view. Try again near some.')
+end
+
+-- /lg axes = show what has been learned;  /lg axes reset = learn again.
+local function check_axes(reset)
+    if reset then
+        ground_b, cfg.ground_axis, cfg.walk_method = nil, '', 0
+        AX.locked, AX.sy, AX.sh, AX.x = false, 0, 0, nil
+        mark_dirty()
+        say('Axis learning restarted. Run around for about 30 yalms (not only along one straight line) and I will say when I have it.')
         return
     end
-    local fit = (errZ < errY) and 'Z' or 'Y'
-    say(string.format('Axis check (%d entities): X+Y off by %.1f, X+Z off by %.1f. Built-in: X+%s - %s.',
-        n, errY / n, errZ / n, ground_b, fit == ground_b and 'matches' or 'MISMATCH, please report this'))
+    say(string.format('Ground axis: %s.  Movement seen: Y %.0f, Z %.0f yalms.',
+        ground_b and ('X + ' .. ground_b) or 'not learned yet', AX.sy, AX.sh))
 end
 
 local function set_anchor()
     local me = my_index()
     if me == 0 then return end
-    local x, b = hpos(me)
-    anchor = { x = x, z = b, zone = my_zone() }
-    cfg.home_x, cfg.home_b, cfg.home_zone = x, b, anchor.zone
+    local x, y, h = pos3(me)
+    anchor = make_anchor(x, y, h, my_zone())
+    cfg.home_x, cfg.home_y, cfg.home_h, cfg.home_zone = x, y, h, anchor.zone
     anchor_giveup = 0
     mark_dirty()
 end
@@ -281,17 +311,33 @@ local function find_route(name)
 end
 
 local function active_route()
-    if not cfg.route_on or ground_b == nil or os.clock() < route_giveup then return nil end
+    if not cfg.route_on or os.clock() < route_giveup then return nil end
+    if ground_b == nil then
+        if os.clock() - old_warn > 30 then
+            old_warn = os.clock()
+            say('Still learning the ground axes: run around for ~30 yalms (not only in a straight line along one axis), or record a route.')
+        end
+        return nil
+    end
     local r = find_route(cfg.route_name)
-    if r and r.points and #r.points >= 1 and r.zone == my_zone() then return r end
+    if r and r.points and #r.points >= 1 and r.zone == my_zone() then
+        if not r.points[1][3] then
+            if os.clock() - old_warn > 30 then
+                old_warn = os.clock()
+                say('Route "' .. r.name .. '" uses the old format. Please record it again.')
+            end
+            return nil
+        end
+        return r
+    end
     return nil
 end
 
 local function rec_point()
     local me = my_index()
     if not rec or me == 0 then return end
-    local x, b = hpos(me)
-    rec.pts[#rec.pts + 1] = { x, b }
+    local x, y, h = pos3(me)
+    rec.pts[#rec.pts + 1] = { x, y, h }
 end
 
 local function rec_start(name)
@@ -307,11 +353,11 @@ local function rec_tick()   -- called a few times a second
     if not rec then return end
     local me = my_index()
     if me == 0 then return end
-    local x, b = hpos(me)
+    local x, y, h = pos3(me)
     local last = rec.pts[#rec.pts]
-    if not last then rec.pts[1] = { x, b }; return end
-    local dx, db = x - last[1], b - last[2]
-    if dx * dx + db * db >= cfg.route_step * cfg.route_step then rec.pts[#rec.pts + 1] = { x, b } end
+    if not last then rec.pts[1] = { x, y, h }; return end
+    local dx, dy, dh = x - last[1], y - last[2], h - last[3]     -- axis-independent distance
+    if dx * dx + dy * dy + dh * dh >= cfg.route_step * cfg.route_step then rec.pts[#rec.pts + 1] = { x, y, h } end
 end
 
 local function rec_stop(save)
@@ -347,7 +393,7 @@ local function begin_patrol(r, me)
     local cx, cb = hpos(me)
     local best, bd
     for i, p in ipairs(r.points) do
-        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
+        local d = math.sqrt((p[1] - cx) ^ 2 + (pb(p) - cb) ^ 2)
         if not bd or d < bd then best, bd = i, d end
     end
     if ps.name ~= r.name or not r.points[ps.idx] then
@@ -356,9 +402,10 @@ local function begin_patrol(r, me)
         -- resuming after a fight: carry on to the point we were heading for,
         -- unless the fight left us much closer to a different one
         local p = r.points[ps.idx]
-        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
+        local d = math.sqrt((p[1] - cx) ^ 2 + (pb(p) - cb) ^ 2)
         if d > bd + 25 then ps.idx = best end
     end
+    ps.best, ps.t_wp, ps.skips = nil, os.clock(), 0
     ret = { d = nil, t = os.clock(), fails = 0, good = 0, rung = 1, px = 0, pb = 0 }
 end
 
@@ -450,18 +497,27 @@ local function walk_step(tx, tb, me, now)
     end
     local NOWAY = "None of the ways to walk there worked."
 
-    -- Are we really heading for the target? Compare where we actually moved with the
-    -- straight line to it (so half-working methods don't pass as working).
+    -- How are we doing? While calibrating, we need the movement to head for the target (that is
+    -- how a wrong method is told from a right one). Once a method is known, only "are we moving at
+    -- all" matters: the game turns in arcs and slides along walls, so a straight-line test gives
+    -- false alarms there.
     local cx, cb = hpos(me)
+    if ret.lx then ret.path = (ret.path or 0) + math.sqrt((cx - ret.lx) ^ 2 + (cb - ret.lb) ^ 2) end
+    ret.lx, ret.lb = cx, cb
     if ret.d == nil then
-        ret.d, ret.t, ret.px, ret.pb = 0, now, cx, cb
+        ret.d, ret.t, ret.px, ret.pb, ret.path = 0, now, cx, cb, 0
     elseif now - ret.t >= 1.5 then
         local mvx, mvb = cx - ret.px, cb - ret.pb
         local mv = math.sqrt(mvx * mvx + mvb * mvb)
         local gx, gb = tx - ret.px, tb - ret.pb
         local gl = math.sqrt(gx * gx + gb * gb)
-        local aligned = gl < 2 or (mv >= 2 and (mvx * gx + mvb * gb) / (mv * gl) >= 0.9)
-        if aligned then
+        local ok
+        if calibrating then
+            ok = gl < 2 or (mv >= 2 and (mvx * gx + mvb * gb) / (mv * gl) >= 0.9)
+        else
+            ok = gl < 2 or (ret.path or 0) >= 3
+        end
+        if ok then
             ret.fails = 0
             ret.good = ret.good + 1
             if calibrating and ret.good >= 2 then
@@ -470,20 +526,20 @@ local function walk_step(tx, tb, me, now)
                 say('Found a way to walk (method ' .. ret.rung .. '); remembered.')
             end
         elseif calibrating then
-            if next_rung() then return 'failed', NOWAY end
+            if next_rung() then return 'failed', NOWAY, 'nomethod' end
         else
             ret.fails = ret.fails + 1
-            if ret.fails >= 3 then return 'failed', "Can't get there (blocked?)." end
+            if ret.fails >= 3 then return 'failed', "Can't get there (blocked?).", 'blocked' end
         end
-        ret.d, ret.t, ret.px, ret.pb = 0, now, cx, cb
+        ret.d, ret.t, ret.px, ret.pb, ret.path = 0, now, cx, cb, 0
     end
 
     local rung = calibrating and ret.rung or cfg.walk_method
     if not drive_to_point(rung, me, tx, tb) then
         if calibrating then
-            if next_rung() then return 'failed', NOWAY end
+            if next_rung() then return 'failed', NOWAY, 'nomethod' end
         else
-            return 'failed', 'That way of walking stopped working (try /lg calibrate).'
+            return 'failed', 'That way of walking stopped working (try /lg calibrate).', 'nomethod'
         end
     end
     return 'moving'
@@ -878,19 +934,58 @@ local function tick()
         end
         local p = r.points[ps.idx]
         local cx, cb = hpos(me)
-        local d = math.sqrt((p[1] - cx) ^ 2 + (p[2] - cb) ^ 2)
-        if d <= WP_TOL then
-            if #r.points <= 1 then stop_move(); return end     -- a single point is just a spot to wait at
-            advance_route(r)
-            ret.d, ret.lm = nil, nil
-            p = r.points[ps.idx]
+        local d = math.sqrt((p[1] - cx) ^ 2 + (pb(p) - cb) ^ 2)
+
+        -- Reached it: close enough, or we ran past it (the game turns in arcs, so with a tight
+        -- tolerance we could otherwise circle around a point we overshot).
+        local reached = d <= WP_TOL
+        if not reached then
+            if not ps.best or d < ps.best then ps.best = d
+            elseif ps.best <= 8 and d > ps.best + 1.0 then reached = true end
         end
-        local st, msg = walk_step(p[1], p[2], me, now)
+        local function next_point()
+            advance_route(r)
+            ps.best, ps.t_wp = nil, now
+            ret.d, ret.lm, ret.fails = nil, nil, 0
+            return r.points[ps.idx]
+        end
+        -- A point we cannot get to (blocked, or inside something): skip a few, then pause the route.
+        local function skip_point(why)
+            ps.skips = ps.skips + 1
+            if ps.skips > 3 then
+                route_giveup = now + 60
+                stop_move()
+                say(why .. ' Pausing the route for a minute.')
+                set_state('idle')
+                return false
+            end
+            say(why .. ' Skipping to the next point.')
+            return next_point()
+        end
+
+        if reached then
+            if #r.points <= 1 then stop_move(); return end     -- a single point is just a spot to wait at
+            ps.skips = 0
+            p = next_point()
+            for _ = 1, 4 do      -- closely spaced points: don't aim at one we are already standing on
+                if math.sqrt((p[1] - cx) ^ 2 + (pb(p) - cb) ^ 2) > WP_TOL then break end
+                p = next_point()
+            end
+        elseif now - ps.t_wp > 25 then
+            p = skip_point("Can't reach this point.")
+            if not p then return end
+        end
+
+        local st, msg, kind = walk_step(p[1], pb(p), me, now)
         if st == 'failed' then
-            route_giveup = now + 60
-            stop_move()
-            say(msg .. ' Pausing the route for a minute.')
-            set_state('idle')
+            if kind == 'blocked' then
+                if not skip_point(msg) then return end
+            else
+                route_giveup = now + 60
+                stop_move()
+                say(msg .. ' Pausing the route for a minute.')
+                set_state('idle')
+            end
         end
         return
     end
@@ -1309,6 +1404,9 @@ local function page_routes()
         return
     end
 
+    if ground_b == nil then
+        imgui.TextColored(C.accent, 'Learning ground axes: run ~30 yalms (record a route, or just run around).')
+    end
     note('Patrol a recorded route and fight what you meet, instead of hunting mob to mob.')
     imgui.Spacing()
     check('Follow a route', 'route_on')
@@ -1442,6 +1540,7 @@ ashita.events.register('d3d_present', 'lg_present', function()
     end
     if now - last_tick > 0.25 then
         last_tick = now
+        pcall(learn_axes)
         tick()
         rec_tick()
     end
@@ -1474,7 +1573,7 @@ ashita.events.register('command', 'lg_command', function(e)
         elseif act == 'cancel' then rec_stop(false)
         else say('/lg route rec <name> | point | stop | cancel') end
     elseif sub == 'axes' then
-        check_axes()
+        check_axes((args[3] or ''):lower() == 'reset')
     elseif sub == 'calibrate' then
         cfg.walk_method = 0; mark_dirty()
         say('Will re-detect how to walk home next time.')

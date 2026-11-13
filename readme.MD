@@ -1,4 +1,4 @@
-# LuvlyGrinder v1.2
+# LuvlyGrinder v1.3
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -92,4 +92,4 @@ Notes:
 - A route belongs to the zone where you recorded it.
 - Routes replace the home spot while **Follow a route** is on.
 - Walking a route uses the same walking method as returning to the anchor. The first time, it tries a few ways and remembers the one that works.
-- If a leg of the route is blocked, the bot says so in chat and pauses the route for a minute.
+- A point counts as reached when you get close to it, or when the bot runs past it. If it can't reach a point (blocked, or stuck on it for about 25 seconds), it says so in chat and skips to the next one. After 3 skips in a row, it pauses the route for a minute.
