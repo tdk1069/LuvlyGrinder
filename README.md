@@ -1,4 +1,4 @@
-# LuvlyGrinder v1.4
+# LuvlyGrinder v1.6
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -27,6 +27,9 @@ To stop, untick **Enabled**.
 | `/lg` | Show or hide the window |
 | `/lg start` | Turn the bot on |
 | `/lg stop` | Turn the bot off |
+| `/lg resetpos` | Move the window to the top-left corner (0,0) |
+| `/lg pet` | Print what the bot sees for your pet (job ids, pet name, HP) - useful for reporting problems |
+| `/lg compact` | Switch between the full window and the small status window |
 | `/lg anchor` | Set the home-spot anchor at your position |
 | `/lg calibrate` | Re-detect how the bot walks to a spot |
 | `/lg axes` | Show the ground axis the bot is using. `/lg axes reset` makes it learn the axis again from your movement |
@@ -77,6 +80,19 @@ All settings save automatically for each character. Enabled does not save (the b
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## What's new in 1.6
+
+- **Pet page** for Summoner, Beastmaster and Puppetmaster. Tick **Use pet support**; the job is picked from your main (then sub) job, or choose one. It summons or calls your pet when there is none, can wait for it before hunting, sends it in when a fight starts (Assault / Fight / Deploy) and looks after it. Mobs claimed by your pet count as yours.
+  - **Summoner**: choose the avatar or spirit (or type a custom command), the minimum MP% to summon, whether to send the avatar away before resting on MP (it is summoned again after the rest), and an optional HP% to release a hurt avatar. Add Blood Pacts on the Combat page, e.g. `/pet "Thunderspark" <t>`.
+  - **Beastmaster** (jug pets only): set the jug for Call Beast, and optionally pet food and an HP% for Reward. Jug and food are swapped into the ammo slot when needed.
+  - **Puppetmaster**: Activate, Deploy, and optional Repair with your oil at a chosen HP%. Add Maneuvers on the Combat page.
+- The compact window shows your pet and its HP.
+- **Window page**: an opacity slider (affects both windows) and a button to move the window to the top-left. Same as `/lg resetpos`.
+
+## What's new in 1.5
+
+- **Compact view**: press **Compact view** at the top of the window (or `/lg compact`) to swap it for a small status window you can park at the side of the screen. It shows Start/Stop, what the bot is doing and which step, the current target with its HP bar, ticked monsters in range, kills, kills per hour, running time, and your HP/MP. Press **Full view** to go back. The choice is saved. Kills count targets the bot killed this session; **Reset** clears the stats.
 
 ## What's new in 1.4
 
