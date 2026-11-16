@@ -38,7 +38,8 @@ local defaults = T{
     home_h      = false,
     ground_axis = 'Y',                 -- second ground axis: Y confirmed in-game ('' = learn it from movement)
     walk_method = 1,                   -- how we steer (1 = known to work; 0 = auto-detect; /lg calibrate resets to 0)
-    combat_style = 1,                  -- 1 = melee, 2 = ranged
+    combat_style = 1,                  -- 1 = melee, 2 = ranged, 3 = pet only (the pet does the fighting)
+    pet_dist    = 15,                  -- pet only: stop this far from the mob and send the pet in
     ranged_kind = 1,                   -- 1 = ranged attack (/ra), 2 = spell/ability command
     ranged_cmd  = '/ma "Stone" <t>',
     ranged_dist = 12,                  -- stand this far from the mob and shoot/cast
@@ -854,7 +855,7 @@ local function pet_job()
     end
     return 0
 end
-local function pet_job_active() return cfg.pet_on and pet_job() or 0 end
+local function pet_job_active() return (cfg.pet_on or cfg.combat_style == 3) and pet_job() or 0 end
 
 -- Summoner with no avatar and not enough MP to summon one: go and rest first.
 function pet.needs_mp(mpp)
@@ -943,7 +944,7 @@ end
 -- Send the pet at the target (once per few seconds, only if it isn't already fighting).
 function pet.attack(now, target)
     local job = pet_job_active()
-    if job == 0 or not cfg.pet_attack or now - pet.atk < 5 or now - last_ability <= 1.5 then return end
+    if job == 0 or (not cfg.pet_attack and cfg.combat_style ~= 3) or now - pet.atk < 5 or now - last_ability <= 1.5 then return end
     local pi = pet_info()
     if not pi or mm():GetEntity():GetStatus(pi) == 1 then return end
     set_target(target)
@@ -1083,7 +1084,7 @@ local function tick()
         tgt = t
         if tgt then
             pulls = 0
-            if cfg.pull_mode == 3 or tclaim == 'ours' or cfg.combat_style == 2 then
+            if cfg.pull_mode == 3 or tclaim == 'ours' or cfg.combat_style >= 2 then
                 face_next = 0
                 set_state('fight')
             else
@@ -1238,6 +1239,25 @@ local function tick()
             stop_move(); tgt = nil; set_state('idle'); return
         end
         if pet.tick(now, mpp, true) then return end          -- heal the pet mid-fight
+        -- Pet only style: walk to sending distance, stop, send the pet in, and stay out of the fight.
+        -- If the pet is gone (died / released) this falls through and we fight it ourselves.
+        if cfg.combat_style == 3 then
+            if pet_job_active() == 0 then
+                say('Pet only mode needs a Summoner, Beastmaster or Puppetmaster. Set the job on the Pet page. Stopping.')
+                stop_all()
+                return
+            end
+            if pet_info() then
+                if following then
+                    if d <= cfg.pet_dist then stop_move() end
+                elseif d > cfg.pet_dist + 3 then
+                    move_to(tgt)
+                end
+                if not following and d <= cfg.pet_dist + 3 then pet.attack(now, tgt) end
+                use_abilities(now, true)                      -- Blood Pacts / Maneuvers etc. from the Combat page
+                return
+            end
+        end
         pet.attack(now, tgt)
         -- Ranged style: close to shooting distance, then shoot or cast on repeat. Never melee.
         if cfg.combat_style == 2 then
@@ -1440,7 +1460,7 @@ local function page_monsters()
     end
 end
 
-local STYLES = { 'Melee', 'Ranged' }
+local STYLES = { 'Melee', 'Ranged', 'Pet only' }
 local RANGED_KINDS = { 'Ranged attack (/ra)', 'Spell / ability' }
 
 local function page_attack()
@@ -1453,7 +1473,15 @@ local function page_attack()
     end
     imgui.Spacing()
 
-    if cfg.combat_style == 2 then
+    if cfg.combat_style == 3 then
+        note('You hunt, the pet fights. You walk to the distance below, send the pet in, and never melee. If the pet dies, you fight the mob yourself.')
+        imgui.Spacing()
+        slider('Send the pet from (yalms)', 'pet_dist', 5, 25)
+        note('Set up summoning and pet care on the Pet page. Blood Pacts / Maneuvers go on the Combat page.')
+        if pet_job() == 0 then
+            imgui.TextColored(C.accent, 'No SMN / BST / PUP job found: pick one on the Pet page.')
+        end
+    elseif cfg.combat_style == 2 then
         note('Shoots or casts from a distance and never melees.')
         imgui.Spacing()
         if imgui.BeginCombo('Attack with', RANGED_KINDS[cfg.ranged_kind]) then
@@ -1652,7 +1680,9 @@ end
 
 local function page_pet()
     heading('Pet')
-    if not check('Use pet support (SMN / BST / PUP)', 'pet_on') then
+    if cfg.combat_style == 3 then
+        note('Pet only fighting style is on, so pet support is always active.')
+    elseif not check('Use pet support (SMN / BST / PUP)', 'pet_on') then
         note('Summons or calls your pet, sends it in, and looks after it.')
         return
     end

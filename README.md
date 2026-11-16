@@ -88,6 +88,7 @@ All settings save automatically for each character. Enabled does not save (the b
   - **Beastmaster** (jug pets only): set the jug for Call Beast, and optionally pet food and an HP% for Reward. Jug and food are swapped into the ammo slot when needed.
   - **Puppetmaster**: Activate, Deploy, and optional Repair with your oil at a chosen HP%. Add Maneuvers on the Combat page.
 - The compact window shows your pet and its HP.
+- **Pet only fighting style**: on the Attack page, set **Fighting style** to *Pet only*. You hunt as normal, walk to the **Send the pet from** distance, stop, and send the pet in (Assault / Fight / Deploy). You never melee. Summoning and pet care use the Pet page, and Blood Pacts or Maneuvers can go on the Combat page. If the pet dies or is released mid-fight, you fight the mob yourself.
 - **Window page**: an opacity slider (affects both windows) and a button to move the window to the top-left. Same as `/lg resetpos`.
 
 ## What's new in 1.5
