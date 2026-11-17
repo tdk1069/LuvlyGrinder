@@ -1,4 +1,4 @@
-# LuvlyGrinder v1.6
+# LuvlyGrinder v1.8
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -28,6 +28,7 @@ To stop, untick **Enabled**.
 | `/lg start` | Turn the bot on |
 | `/lg stop` | Turn the bot off |
 | `/lg resetpos` | Move the window to the top-left corner (0,0) |
+| `/lg buffs` | Print your status effect ids and whether the bot sees a DoT, Protect, Shell or Silence on you |
 | `/lg pet` | Print what the bot sees for your pet (job ids, pet name, HP) - useful for reporting problems |
 | `/lg compact` | Switch between the full window and the small status window |
 | `/lg anchor` | Set the home-spot anchor at your position |
@@ -80,6 +81,15 @@ All settings save automatically for each character. Enabled does not save (the b
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## What's new in 1.8
+
+- **Routes page, Respawn wait**: tick *Rest when the route has no mobs left*. A pass is once along a route (or one lap of a loop). After the set number of passes with no kill, the bot stops, sits, and waits at least the time you set (and, if ticked, until HP and MP are full) so mobs can respawn. Then it carries on from the point it was heading for, and the count starts again. Any kill resets the count. A mob appearing, or something attacking you, ends the wait early.
+
+## What's new in 1.7
+
+- **Resting page, Damage over time**: tick *Don't rest for HP while poisoned / Dia / Bio / burned etc.* to stop the sit / stand cycle. While a DoT (Poison, Burn, Frost, Choke, Rasp, Shock, Drown, Dia, Bio) is on you, low HP no longer sends you to rest and a rest doesn't wait for HP to recover. MP resting works as before, and below 30% HP the bot rests anyway.
+- **Resting page, Before resting**: when HP is low enough to rest, the bot can first recast **Protect** and/or **Shell** if they have worn off, then cast your **cure command** until HP reaches the level you set (or the cast limit or MP% minimum is hit), then sit down for whatever is left. Use the spell your job has, e.g. `/ma "Cure III" <me>`. If two casts don't raise your HP, it skips the cure for a few minutes and says so in chat. It won't cast while silenced. Run `/lg buffs` if it doesn't seem to see your Protect or a DoT.
 
 ## What's new in 1.6
 

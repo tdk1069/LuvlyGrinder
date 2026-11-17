@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '1.6'
+addon.version = '1.8'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -48,11 +48,25 @@ local defaults = T{
     ammo_name   = '',                  -- blank = the ammo that was equipped before
     route_on    = false,               -- patrol a recorded route instead of hunting mob to mob
     route_name  = '',
+    wait_on     = false,               -- routes: after some passes with no kill, sit and let mobs respawn
+    wait_passes = 3,                   -- empty passes (a pass = once along the route, or one lap of a loop)
+    wait_secs   = 90,                  -- wait at least this long
+    wait_full   = true,                -- ...and until HP / MP are full
     route_radius = 15,                 -- fight monsters this close to us while patrolling
     route_step  = 4,                   -- recording: add a point every this many yalms
     routes      = T{},                 -- list of { name, zone, ending = 'reverse'|'loop', points = { {x, b}, ... } }
     compact     = false,               -- small status window instead of the full settings window
     alpha       = 0.97,                -- window background opacity (both windows)
+    rest_skip_dot = false,             -- don't rest for HP while a damage-over-time effect is on us
+    care_on     = false,               -- cast a cure (and keep Protect / Shell up) before sitting down to rest
+    care_cmd    = '/ma "Cure" <me>',
+    care_to     = 80,                  -- keep curing until HP is at least this %
+    care_casts  = 3,                   -- at most this many cures per rest
+    care_min_mp = 30,                  -- only cast with at least this MP%
+    prot_on     = false,
+    prot_cmd    = '/ma "Protect" <me>',
+    shell_on    = false,
+    shell_cmd   = '/ma "Shell" <me>',
     pet_on      = false,               -- pet support (Summoner / Beastmaster / Puppetmaster)
     pet_job     = 0,                   -- 0 = from my job, else 15 = SMN, 9 = BST, 18 = PUP
     pet_summon  = true,                -- summon / call / activate a pet when there is none
@@ -109,7 +123,7 @@ local last_shot = 0       -- ranged mode: time of the last shot/cast
 local faced = { idx = nil, t = 0 }   -- last entity we ran toward (running at it turns us to face it)
 local rec = nil           -- route recording in progress: { name, pts }
 local route_giveup = 0    -- os.clock() until which route patrolling is paused (couldn't walk it)
-local ps = { name = nil, idx = 1, dir = 1, best = nil, t_wp = 0, skips = 0 }   -- patrol progress: current point, direction, closest approach, time on this point, consecutive skips
+local ps = { name = nil, idx = 1, dir = 1, best = nil, t_wp = 0, skips = 0, passes = 0, resp_t0 = 0 }   -- patrol progress: current point, direction, closest approach, time on this point, consecutive skips
 
 local state    = 'idle'   -- idle | return | rest | stand | approach | pull | fight
 local tgt      = nil      -- current target index
@@ -422,11 +436,12 @@ local function advance_route(r)
     local n = #r.points
     if n <= 1 then ps.idx = 1; return end
     if r.ending == 'loop' then
+        if ps.idx == n then ps.passes = ps.passes + 1 end     -- a lap is done
         ps.idx = ps.idx % n + 1                -- after the last point, straight back to the first
     else                                       -- 'reverse': run it backwards at either end
         local nxt = ps.idx + ps.dir
-        if nxt > n then ps.dir = -1; nxt = n - 1
-        elseif nxt < 1 then ps.dir = 1; nxt = 2 end
+        if nxt > n then ps.dir = -1; nxt = n - 1; ps.passes = ps.passes + 1
+        elseif nxt < 1 then ps.dir = 1; nxt = 2; ps.passes = ps.passes + 1 end
         ps.idx = nxt
     end
 end
@@ -439,7 +454,7 @@ local function begin_patrol(r, me)
         if not bd or d < bd then best, bd = i, d end
     end
     if ps.name ~= r.name or not r.points[ps.idx] then
-        ps.name, ps.idx, ps.dir = r.name, best, 1          -- fresh start: nearest point
+        ps.name, ps.idx, ps.dir, ps.passes = r.name, best, 1, 0   -- fresh start: nearest point
     else
         -- resuming after a fight: carry on to the point we were heading for,
         -- unless the fight left us much closer to a different one
@@ -968,6 +983,92 @@ local function pet_debug()
 end
 
 --------------------------------------------------------------------------------
+-- Rest helpers: ignore DoTs, and cure / re-buff before sitting down
+--------------------------------------------------------------------------------
+local DOT_IDS   = { [3] = 'Poison', [128] = 'Burn', [129] = 'Frost', [130] = 'Choke', [131] = 'Rasp',
+                    [132] = 'Shock', [133] = 'Drown', [134] = 'Dia', [135] = 'Bio' }
+local DOT_FLOOR = 30     -- below this HP% a DoT no longer stops us resting
+local CARE_GAP  = 5      -- seconds between casts (cast time + recast)
+local care = { active = false, n = 0, t = 0, hp0 = 0, b = {}, off = 0 }
+
+-- The set of status effect ids on us, or nil if they can't be read.
+local function status_set()
+    local ok, icons = pcall(function() return mm():GetPlayer():GetStatusIcons() end)
+    if not ok or icons == nil then return nil end
+    local set = {}
+    for i = 0, 31 do
+        local ok2, id = pcall(function() return icons[i] end)
+        if ok2 and type(id) == 'number' and id > 0 and id < 0x2FF then set[id] = true end
+    end
+    return set
+end
+
+local function dot_name()
+    local set = status_set()
+    if not set then return nil end
+    for id, nm in pairs(DOT_IDS) do if set[id] then return nm end end
+    return nil
+end
+
+-- True when we should NOT rest for HP right now (a DoT would keep knocking HP down and cause sit / stand cycles).
+function care.ignore_hp(hpp)
+    return cfg.rest_skip_dot and hpp >= DOT_FLOOR and dot_name() ~= nil
+end
+
+local BUFFS = { { 'Protect', 40, 'prot_on', 'prot_cmd' }, { 'Shell', 41, 'shell_on', 'shell_cmd' } }
+
+-- Called from the idle branch while we are about to rest for low HP. Returns true while it is busy casting.
+function care.tick(now, hpp, mpp)
+    if not cfg.care_on and not cfg.prot_on and not cfg.shell_on then care.active = false; return false end
+    if now < care.off then return false end
+    if not care.active then
+        if hpp >= cfg.rest_start or care.ignore_hp(hpp) then return false end
+        care.active, care.n, care.t, care.hp0, care.b = true, 0, 0, hpp, {}
+    end
+    if now - care.t < CARE_GAP then return true end            -- the last cast is still going
+    local set = status_set()
+    if mpp < cfg.care_min_mp or (set and set[6]) then          -- too little MP, or silenced
+        care.active = false
+        return false
+    end
+    -- Keep Protect / Shell up first
+    for _, b in ipairs(BUFFS) do
+        local nm, id, on, c = b[1], b[2], cfg[b[3]], cfg[b[4]]
+        if on and set and not set[id] and (care.b[nm] or 0) < 2 and ability_ready(c) then
+            care.b[nm] = (care.b[nm] or 0) + 1
+            care.t = now
+            cmd(c)
+            return true
+        end
+    end
+    -- Then cure
+    if cfg.care_on and hpp < cfg.care_to and care.n < cfg.care_casts and ability_ready(cfg.care_cmd) then
+        if care.n >= 2 and hpp <= care.hp0 then                -- two casts and no healing: wrong job, no MP, interrupted...
+            say("The cure doesn't seem to be working (HP did not rise). Skipping it for a few minutes.")
+            care.active, care.off = false, now + 300
+            return false
+        end
+        care.n = care.n + 1
+        care.t = now
+        cmd(cfg.care_cmd)
+        return true
+    end
+    care.active = false
+    return false
+end
+
+local function care_debug()
+    local set = status_set()
+    if not set then say('Could not read your status effects. Please report this.'); return end
+    local ids = {}
+    for id in pairs(set) do ids[#ids + 1] = id end
+    table.sort(ids)
+    say('Status effect ids: ' .. (#ids > 0 and table.concat(ids, ', ') or '(none)') ..
+        string.format('   DoT: %s   Protect: %s   Shell: %s   Silence: %s',
+            dot_name() or 'none', set[40] and 'yes' or 'no', set[41] and 'yes' or 'no', set[6] and 'yes' or 'no'))
+end
+
+--------------------------------------------------------------------------------
 -- Brain
 --------------------------------------------------------------------------------
 local function abandon()
@@ -1000,7 +1101,7 @@ local function tick()
             set_state('idle')
             return
         end
-        local done = hpp >= cfg.rest_stop and (not cfg.use_mp or mpp >= cfg.mp_stop) and not waiting and not pet.needs_mp(mpp)
+        local done = (hpp >= cfg.rest_stop or care.ignore_hp(hpp)) and (not cfg.use_mp or mpp >= cfg.mp_stop) and not waiting and not pet.needs_mp(mpp)
         if done then
             if mystat == 33 then cmd('/heal off') end
             set_state('stand')                 -- give the stand-up animation time to finish
@@ -1026,6 +1127,29 @@ local function tick()
         return
     end
 
+    -- Route is empty: sit and wait for respawns (and top up HP / MP) ----------------------
+    if state == 'respawn' then
+        if pick_target() or not active_route() then
+            if mystat == 33 then cmd('/heal off'); set_state('stand') else set_state('idle') end
+            return
+        end
+        if mystat == 1 then set_state('idle'); return end     -- something hit us
+        local waited = now - ps.resp_t0
+        local full = true
+        if cfg.wait_full then
+            local okm, mmax = pcall(function() return mm():GetPlayer():GetMPMax() end)
+            local mp_full = (not cfg.use_mp) or mpp >= 100 or (okm and mmax == 0)
+            full = (hpp >= 100 or care.ignore_hp(hpp)) and mp_full
+        end
+        if (waited >= cfg.wait_secs and full) or waited >= cfg.wait_secs + 600 then
+            if mystat == 33 then cmd('/heal off') end
+            set_state('stand')                                -- then back to the route, at the point we were heading for
+        elseif mystat ~= 33 and now - t_state > 2 then
+            cmd('/heal on'); t_state = now
+        end
+        return
+    end
+
     -- Running back to the anchor ------------------------------------------------------
     if state == 'return' then
         local function giveup(msg)
@@ -1047,7 +1171,7 @@ local function tick()
         return
     end
 
-    local need_rest = hpp < cfg.rest_start or (cfg.use_mp and mpp < cfg.mp_start) or pet.needs_mp(mpp)
+    local need_rest = (hpp < cfg.rest_start and not care.ignore_hp(hpp)) or (cfg.use_mp and mpp < cfg.mp_start) or pet.needs_mp(mpp)
 
     -- Idle: rest or choose a target ----------------------------------------------
     if state == 'idle' then
@@ -1068,7 +1192,8 @@ local function tick()
                 return
             end
         end
-        if (need_rest or waiting) and tclaim ~= 'ours' then
+        if tclaim == 'ours' then care.active = false end
+        if (need_rest or waiting or care.active) and tclaim ~= 'ours' then
             -- Low HP/MP (or waiting for the healer) and nothing is attacking us: don't start another fight.
             -- Right after a kill we're still flagged engaged, so disengage and
             -- wait for that to clear before resting.
@@ -1077,8 +1202,11 @@ local function tick()
                 if now - last_attack > 1 then cmd('/attack off'); last_attack = now end
                 return
             end
-            if pet.release_for_rest(now, mpp) then return end      -- Summoner: avatar away first (perpetuation costs MP)
-            cmd('/heal on'); set_state('rest'); return
+            if care.tick(now, hpp, mpp) then return end             -- cure / Protect / Shell before sitting
+            if need_rest or waiting then
+                if pet.release_for_rest(now, mpp) then return end   -- Summoner: avatar away first (perpetuation costs MP)
+                cmd('/heal on'); set_state('rest'); return
+            end
         end
         if tclaim ~= 'ours' and pet.tick(now, mpp, false) then return end   -- get / heal the pet before pulling
         tgt = t
@@ -1111,6 +1239,14 @@ local function tick()
         local r = active_route()
         if not r or pick_target() or need_rest or waiting then
             set_state('idle')                  -- idle decides: fight, rest, or carry on later
+            return
+        end
+        if cfg.wait_on and ps.passes >= cfg.wait_passes and #r.points > 1 then
+            stop_move()
+            say(string.format('No kills in %d passes of the route. Resting while mobs respawn.', ps.passes))
+            ps.passes, ps.resp_t0 = 0, now
+            cmd('/heal on')
+            set_state('respawn')
             return
         end
         local p = r.points[ps.idx]
@@ -1175,6 +1311,7 @@ local function tick()
     if not tgt or not alive(tgt) then
         if tgt and state == 'fight' and (ent:GetHPPercent(tgt) <= 0 or ent:GetStatus(tgt) >= 2) then
             stats.kills = stats.kills + 1                  -- the mob we were fighting died
+            ps.passes = 0                                  -- the route is producing mobs: restart the empty-pass count
         end
         stop_move()
         tgt = nil
@@ -1530,6 +1667,25 @@ local function page_resting()
         slider('Rest until MP%', 'mp_stop', 10, 100)
     end
 
+    subheading('Damage over time')
+    check("Don't rest for HP while poisoned / Dia / Bio / burned etc.", 'rest_skip_dot')
+    note('Stops the sit / stand cycle: the DoT keeps your HP down. Below 30% HP it rests anyway. MP resting is unaffected.')
+
+    subheading('Before resting')
+    if check('Cure myself before sitting down', 'care_on') then
+        textbox('Cure command', 'care_cmd')
+        slider('Cure until HP%', 'care_to', 30, 100)
+        slider('At most this many casts', 'care_casts', 1, 6)
+    end
+    check('Recast Protect first if it has worn off', 'prot_on')
+    if cfg.prot_on then textbox('Protect command', 'prot_cmd') end
+    check('Recast Shell first if it has worn off', 'shell_on')
+    if cfg.shell_on then textbox('Shell command', 'shell_cmd') end
+    if cfg.care_on or cfg.prot_on or cfg.shell_on then
+        slider('Only cast with MP% of at least', 'care_min_mp', 0, 95)
+        note('Runs only when HP is low enough to rest. Use the command your job has, e.g. /ma "Cure III" <me>, or /ma "Cure" <me> with a sub job.')
+    end
+
     subheading('Healer')
     if check('Wait while a party member is low on MP', 'watch_on') then
         local pty = mm():GetParty()
@@ -1629,6 +1785,16 @@ local function page_routes()
     imgui.Spacing()
     check('Follow a route', 'route_on')
     if cfg.route_on then note('While on, the route replaces the home spot.') end
+    if cfg.route_on then
+        subheading('Respawn wait')
+        if check('Rest when the route has no mobs left', 'wait_on') then
+            slider('Empty passes before waiting', 'wait_passes', 1, 8)
+            slider('Wait at least (sec)', 'wait_secs', 15, 600)
+            check('Also rest to full HP / MP', 'wait_full')
+            note(string.format('Empty passes so far: %d of %d. After the wait it carries on from the point it was heading for.', ps.passes, cfg.wait_passes))
+        end
+        imgui.Spacing()
+    end
 
     local cur = cfg.route_name ~= '' and cfg.route_name or '(none)'
     if imgui.BeginCombo('Route', cur) then
@@ -1816,6 +1982,8 @@ local function activity()
         local me = my_index()
         local ad = (me ~= 0 and anchor) and anchor_dist(me) or 0
         return 'Heading to anchor', string.format('%.0f yalms away', ad)
+    elseif state == 'respawn' then
+        return 'Waiting for respawns', string.format('%d s so far', math.floor(os.clock() - ps.resp_t0))
     elseif state == 'patrol' then
         local r = find_route(cfg.route_name)
         return 'Patrolling route', string.format('%s - point %d of %d', cfg.route_name, ps.idx or 0, r and #r.points or 0)
@@ -1823,6 +1991,7 @@ local function activity()
         local verb = ({ approach = 'Approaching', pull = 'Pulling', fight = 'Fighting' })[state] or 'Targeting'
         return verb, ent:GetName(tgt) or '?'
     end
+    if care.active then return 'Healing up', 'before resting' end
     if pet_job_active() ~= 0 and cfg.pet_summon and not pet_info() then
         return 'Getting a pet', PET_JOBS[pet_job()] or ''
     end
@@ -1991,6 +2160,8 @@ ashita.events.register('command', 'lg_command', function(e)
         cfg.compact = not cfg.compact; mark_dirty(); ui_open[1] = true
     elseif sub == 'resetpos' then
         reset_pos = true; ui_open[1] = true
+    elseif sub == 'buffs' then
+        care_debug()
     elseif sub == 'pet' then
         pet_debug()
     elseif sub == 'axes' then
