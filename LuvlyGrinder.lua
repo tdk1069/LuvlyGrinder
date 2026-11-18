@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '1.8'
+addon.version = '2.0'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -88,6 +88,17 @@ local defaults = T{
     watch_name  = '',
     watch_mp_start = 20,               -- start waiting when their MP% drops below this
     watch_mp_stop  = 60,               -- carry on once they are back above this
+    tank_on     = false,               -- tank mode: hold hate, pick up loose mobs, defensive cooldowns, self cure, buffs
+    tank_hate   = T{},                 -- list of { cmd, on, grab } enmity tools (grab = also used on loose mobs)
+    tank_low    = T{},                 -- list of { cmd, on, hp } cures / defensive abilities, used below hp %
+    tank_buffs  = T{},                 -- list of { cmd, on, buff } kept up while the status effect `buff` is missing
+    tank_hate_lost_only = false,       -- only use hate tools when the mob is not attacking us
+    tank_grab   = true,                -- pull mobs that are attacking a party member onto us
+    tank_grab_range = 17,              -- ...when they are this close (Provoke reaches about 17.8)
+    tank_buff_idle = true,             -- keep the buffs up between fights too
+    tank_min_mp = 10,                  -- tank spells (/ma) need at least this MP%
+    tank_gap    = 2,                   -- seconds between tank actions
+    tank_cast_hold = 3,                -- hold still this long after a tank spell so it isn't interrupted
     ability_gap = 3,                   -- seconds between any two abilities (lets spells finish)
     abilities   = T{},                 -- list of { cmd, on, delay, gap }
     selected    = T{},                 -- [mobName] = true
@@ -989,7 +1000,7 @@ local DOT_IDS   = { [3] = 'Poison', [128] = 'Burn', [129] = 'Frost', [130] = 'Ch
                     [132] = 'Shock', [133] = 'Drown', [134] = 'Dia', [135] = 'Bio' }
 local DOT_FLOOR = 30     -- below this HP% a DoT no longer stops us resting
 local CARE_GAP  = 5      -- seconds between casts (cast time + recast)
-local care = { active = false, n = 0, t = 0, hp0 = 0, b = {}, off = 0 }
+local care = { active = false, n = 0, t = 0, hp0 = 0, b = {}, off = 0, cool = 0, dot = nil, floored = false }
 
 -- The set of status effect ids on us, or nil if they can't be read.
 local function status_set()
@@ -998,7 +1009,8 @@ local function status_set()
     local set = {}
     for i = 0, 31 do
         local ok2, id = pcall(function() return icons[i] end)
-        if ok2 and type(id) == 'number' and id > 0 and id < 0x2FF then set[id] = true end
+        -- 255 = empty slot. Real ids go past 255 (Reprisal 403, Copy Image (2) 444...), so keep those.
+        if ok2 and type(id) == 'number' and id > 0 and id ~= 255 and id < 1024 then set[id] = true end
     end
     return set
 end
@@ -1011,8 +1023,23 @@ local function dot_name()
 end
 
 -- True when we should NOT rest for HP right now (a DoT would keep knocking HP down and cause sit / stand cycles).
+-- Refresh which DoT (if any) is on us. Called once per tick.
+function care.refresh() care.dot = dot_name() end
+
+-- True when we should not rest at all right now (HP or MP): a DoT keeps knocking HP down and stops
+-- resting from working, which gives sit / stand cycles. Below DOT_FLOOR % HP we rest anyway, and keep
+-- resting until HP is 15% above that, so it can't flip back and forth around the line.
 function care.ignore_hp(hpp)
-    return cfg.rest_skip_dot and hpp >= DOT_FLOOR and dot_name() ~= nil
+    if not cfg.rest_skip_dot or care.dot == nil then care.floored = false; return false end
+    if hpp < DOT_FLOOR then care.floored = true
+    elseif hpp >= DOT_FLOOR + 15 then care.floored = false end
+    return not care.floored
+end
+
+-- Should the cure / buffs start now even though we may not be resting (HP low but a DoT stops the rest)?
+function care.wants(hpp, now)
+    return (cfg.care_on or cfg.prot_on or cfg.shell_on) and not care.active
+       and hpp < cfg.rest_start and now >= care.off and now >= care.cool
 end
 
 local BUFFS = { { 'Protect', 40, 'prot_on', 'prot_cmd' }, { 'Shell', 41, 'shell_on', 'shell_cmd' } }
@@ -1022,13 +1049,14 @@ function care.tick(now, hpp, mpp)
     if not cfg.care_on and not cfg.prot_on and not cfg.shell_on then care.active = false; return false end
     if now < care.off then return false end
     if not care.active then
-        if hpp >= cfg.rest_start or care.ignore_hp(hpp) then return false end
+        if hpp >= cfg.rest_start or now < care.cool then return false end
         care.active, care.n, care.t, care.hp0, care.b = true, 0, 0, hpp, {}
     end
     if now - care.t < CARE_GAP then return true end            -- the last cast is still going
     local set = status_set()
     if mpp < cfg.care_min_mp or (set and set[6]) then          -- too little MP, or silenced
         care.active = false
+        if care.dot then care.cool = now + 30 end
         return false
     end
     -- Keep Protect / Shell up first
@@ -1054,6 +1082,7 @@ function care.tick(now, hpp, mpp)
         return true
     end
     care.active = false
+    if care.dot then care.cool = now + 30 end                  -- carrying on hunting poisoned: don't start over at once
     return false
 end
 
@@ -1066,6 +1095,284 @@ local function care_debug()
     say('Status effect ids: ' .. (#ids > 0 and table.concat(ids, ', ') or '(none)') ..
         string.format('   DoT: %s   Protect: %s   Shell: %s   Silence: %s',
             dot_name() or 'none', set[40] and 'yes' or 'no', set[41] and 'yes' or 'no', set[6] and 'yes' or 'no'))
+end
+
+--------------------------------------------------------------------------------
+-- Tank: hold hate, pull loose mobs off the party, defensive cooldowns, self cure, buffs
+--------------------------------------------------------------------------------
+local JOB_NAMES = { 'WAR', 'MNK', 'WHM', 'BLM', 'RDM', 'THF', 'PLD', 'DRK', 'BST', 'BRD', 'RNG',
+                    'SAM', 'NIN', 'DRG', 'SMN', 'BLU', 'COR', 'PUP', 'DNC', 'SCH', 'GEO', 'RUN' }
+local tank = { last = 0, busy = 0, used = {}, fails = {}, off = {}, ret = nil, loose = nil }
+
+-- Status ids we know for sure; the game's own buff names (read below) fill in the rest.
+local KNOWN_BUFFS = { ['copy image'] = { 66, 444, 445, 446 }, ['protect'] = { 40 }, ['shell'] = { 41 },
+    ['phalanx'] = { 116 }, ['reprisal'] = { 403 }, ['enmity boost'] = { 289 }, ['defender'] = { 57 },
+    ['sentinel'] = { 62 }, ['third eye'] = { 67 }, ['stoneskin'] = { 37 }, ['blink'] = { 36 },
+    ['regen'] = { 42 }, ['refresh'] = { 43 }, ['haste'] = { 33 } }
+-- Spell / ability name -> the status it gives, where they differ
+local BUFF_ALIAS = { ['crusade'] = 'enmity boost' }
+local buff_map = nil
+
+local function build_buff_map()
+    buff_map = {}
+    for k, v in pairs(KNOWN_BUFFS) do buff_map[k] = { unpack(v) } end
+    local res = AshitaCore:GetResourceManager()
+    for id = 1, 1023 do
+        local ok, nm = pcall(function() return res:GetString('buffs.names', id) end)
+        if ok and type(nm) == 'string' and nm ~= '' then
+            nm = nm:lower():gsub('%s*%b()$', '')             -- "Copy Image (2)" -> "copy image"
+            local t = buff_map[nm] or {}
+            local dup = false
+            for _, x in ipairs(t) do if x == id then dup = true end end
+            if not dup then t[#t + 1] = id end
+            buff_map[nm] = t
+        end
+    end
+end
+
+-- The status name a buff command gives: '/ma "Utsusemi: Ni" <me>' -> 'copy image', '/ma "Protect III" <me>' -> 'protect'
+local function buff_of(c)
+    local n = (c:match('"([^"]+)"') or c:match('^/%w+%s+([^%s<]+)') or ''):lower()
+    if n:find('^utsusemi') then return 'copy image' end
+    n = n:gsub('%s+[ivx]+$', '')
+    return BUFF_ALIAS[n] or n
+end
+
+-- Status ids for an entry's buff (its typed name, or the one worked out from the command). nil = unknown.
+local function buff_ids(e)
+    if not buff_map then build_buff_map() end
+    local nm = (e.buff and e.buff ~= '') and e.buff:lower() or buff_of(e.cmd or '')
+    local t = buff_map[nm]
+    return (t and #t > 0) and t or nil, nm
+end
+
+local function job_info()
+    local pl = mm():GetPlayer()
+    local function get(f) local ok, v = pcall(function() return pl[f](pl) end); return ok and v or 0 end
+    return get('GetMainJob'), get('GetMainJobLevel'), get('GetSubJob'), get('GetSubJobLevel')
+end
+
+-- Does the player have this spell / ability? true / false, or nil when it can't be told.
+local function has_skill(kind, name)
+    local res, pl = AshitaCore:GetResourceManager(), mm():GetPlayer()
+    local ok, r = pcall(function()
+        if kind == 'ma' then
+            local sp = res:GetSpellByName(name, 0)
+            return sp and pl:HasSpell(sp.Index)
+        end
+        local ab = res:GetAbilityByName(name, 0)
+        return ab and pl:HasAbility(ab.Id)
+    end)
+    if ok and type(r) == 'boolean' then return r end
+    return nil
+end
+
+-- Suggested skills per job. heal = the best of these the player has (highest first).
+-- main = only when it is the main job (a sub job is too low for it).
+local TANK_PRESETS = {
+    [1]  = { hate = { { '/ja "Provoke" <t>', true } }, buffs = { { '/ja "Defender" <me>', false } } },
+    [3]  = { heal = { 'ma', 50, 'Cure IV', 'Cure III', 'Cure II', 'Cure' }, hate = { { '/ma "Flash" <t>', true } } },
+    [5]  = { heal = { 'ma', 50, 'Cure IV', 'Cure III', 'Cure II', 'Cure' },
+             buffs = { { '/ma "Phalanx" <me>', true }, { '/ma "Stoneskin" <me>', false } } },
+    [7]  = { heal = { 'ma', 50, 'Cure IV', 'Cure III', 'Cure II', 'Cure' },
+             hate = { { '/ma "Flash" <t>', true }, { '/ja "Shield Bash" <t>', false } },
+             low  = { { '/ja "Sentinel" <me>', 45 }, { '/ja "Rampart" <me>', 35 }, { '/ja "Invincible" <me>', 20 } },
+             buffs = { { '/ma "Phalanx" <me>', true }, { '/ma "Reprisal" <me>', true }, { '/ma "Crusade" <me>', true },
+                       { '/ja "Majesty" <me>', false } } },
+    [8]  = { hate = { { '/ma "Stun" <t>', false } }, low = { { '/ma "Drain" <t>', 60 } } },
+    [12] = { buffs = { { '/ja "Third Eye" <me>', true } } },
+    [13] = { buffs = { { '/ma "Utsusemi: Ni" <me>', true, main = true }, { '/ma "Utsusemi: Ichi" <me>', true } } },
+    [19] = { heal = { 'ja', 55, 'Curing Waltz III', 'Curing Waltz II', 'Curing Waltz' } },
+    [22] = { hate = { { '/ma "Flash" <t>', true }, { '/ma "Foil" <me>', false } },
+             buffs = { { '/ma "Phalanx" <me>', true }, { '/ma "Crusade" <me>', true }, { '/ma "Regen" <me>', false } } },
+}
+
+local WALTZ_TP = { ['curing waltz'] = 200, ['curing waltz ii'] = 350, ['curing waltz iii'] = 500,
+                   ['curing waltz iv'] = 650, ['curing waltz v'] = 800, ['healing waltz'] = 200 }
+local function kind_of(c) return (c:match('^/(%w+)') or ''):lower() end
+local function name_of(c) return c:match('"([^"]+)"') or c:match('^/%w+%s+([^%s<]+)') or '' end
+
+-- Add the suggested skills for the main and sub job (skipping ones already listed, or known to be missing).
+function tank.load_presets()
+    local mj, _, sj = job_info()
+    local added, healed = 0, #cfg.tank_low > 0
+    local function present(list, c) for _, e in ipairs(list) do if e.cmd == c then return true end end end
+    local function usable(c)
+        local k = kind_of(c)
+        return has_skill((k == 'ma') and 'ma' or 'ja', name_of(c)) ~= false
+    end
+    local function add(list, e) if not present(list, e.cmd) and usable(e.cmd) then list[#list + 1] = e; added = added + 1 end end
+    for _, job in ipairs({ mj, sj }) do
+        local p = TANK_PRESETS[job]
+        if p then
+            if p.heal and not healed then
+                local kind, hp, pick = p.heal[1], p.heal[2], nil
+                for i = 3, #p.heal do
+                    local h = has_skill(kind, p.heal[i])
+                    if h then pick = p.heal[i]; break end
+                    if h == nil then pick = p.heal[#p.heal]; break end   -- can't tell: the basic one is safest
+                end
+                if pick then
+                    add(cfg.tank_low, { cmd = '/' .. kind .. ' "' .. pick .. '" <me>', on = true, hp = hp })
+                    healed = true
+                end
+            end
+            for _, h in ipairs(p.hate or {}) do add(cfg.tank_hate, { cmd = h[1], on = true, grab = h[2] }) end
+            for _, l in ipairs(p.low or {}) do add(cfg.tank_low, { cmd = l[1], on = true, hp = l[2] }) end
+            for _, b in ipairs(p.buffs or {}) do
+                if not b.main or job == mj then add(cfg.tank_buffs, { cmd = b[1], on = b[2], buff = '' }) end
+            end
+        end
+    end
+    mark_dirty()
+    say(string.format('Tank: added %d suggested skill%s for %s/%s. Check them on the Tank page.',
+        added, added == 1 and '' or 's', JOB_NAMES[mj] or '?', JOB_NAMES[sj] or '?'))
+end
+
+-- Can we use command c right now? (status effects that block it, MP, recast)
+local function tank_can(c, set, mpp, now)
+    local k = kind_of(c)
+    if set and (set[2] or set[7] or set[10] or set[19] or set[28]) then return false end   -- asleep / petrified / stunned / terror
+    if k == 'ma' or k == 'magic' then
+        if set and (set[6] or set[29]) then return false end                     -- silenced / mute
+        if mpp < cfg.tank_min_mp then return false end
+        if now - (tank.used[c] or 0) < 5 then return false end                  -- spell recast may not show yet
+    elseif k == 'ja' or k == 'jobability' then
+        if set and set[16] then return false end                                 -- amnesia
+        if now - (tank.used[c] or 0) < 2 then return false end
+        local w = WALTZ_TP[name_of(c):lower()]
+        if w and mm():GetParty():GetMemberTP(0) < w then return false end      -- waltzes cost TP
+    end
+    return ability_ready(c)
+end
+
+local function tank_fire(c, target, now)
+    if target and c:find('<t>') then set_target(target) end
+    cmd(c)
+    tank.used[c], tank.last, last_ability = now, now, now
+    local k = kind_of(c)
+    if k == 'ma' or k == 'magic' then tank.busy = now + cfg.tank_cast_hold end
+end
+
+-- What a mob is attacking (entity index), or 0.
+local function mob_target(i)
+    local ok, t = pcall(function() return mm():GetEntity():GetTargetedIndex(i) end)
+    return (ok and type(t) == 'number') and t or 0
+end
+
+-- A mob near us that is attacking a party member (not us, not our pet). Nearest first.
+local function loose_mob(except)
+    local me, own_pet = my_index(), pet_info() or 0
+    local ent, best, bd = mm():GetEntity(), nil, 999
+    for _, c in ipairs(scan()) do
+        if c.index ~= except and c.claim ~= 'theirs' and c.d <= cfg.tank_grab_range and ent:GetStatus(c.index) == 1 then
+            local t = mob_target(c.index)
+            if t ~= 0 and t ~= me and t ~= own_pet and party_idx[t] and c.d < bd then best, bd = c.index, c.d end
+        end
+    end
+    return best
+end
+
+-- Keep the buffs up. Gives up on one for 5 minutes if 3 casts don't make its status appear.
+local function tank_buffs(now, set, mpp)
+    for _, e in ipairs(cfg.tank_buffs) do
+        if e.on and e.cmd and e.cmd ~= '' and now >= (tank.off[e.cmd] or 0) then
+            local ids, nm = buff_ids(e)
+            local have = false
+            if ids and set then
+                for _, id in ipairs(ids) do if set[id] then have = true end end
+            elseif not ids then
+                have = now - (tank.used[e.cmd] or -999) < 60       -- status unknown: recast once a minute
+            else
+                have = true                                          -- can't read our statuses: leave it
+            end
+            if have then
+                if ids then tank.fails[e.cmd] = 0 end
+            elseif tank_can(e.cmd, set, mpp, now) and now - (tank.used[e.cmd] or -999) >= 8 then
+                if ids then tank.fails[e.cmd] = (tank.fails[e.cmd] or 0) + 1 end
+                if (tank.fails[e.cmd] or 0) > 3 then
+                    tank.fails[e.cmd], tank.off[e.cmd] = 0, now + 300
+                    say(string.format('Tank: %s did not give "%s" after 3 casts. Skipping it for 5 minutes.', name_of(e.cmd), nm))
+                else
+                    tank_fire(e.cmd, nil, now)
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- After using a hate tool on a loose mob, put the target back. True while that is pending.
+local function tank_restore(now)
+    if not tank.ret then return false end
+    if now < tank.ret.at then return true end
+    if tank.ret.idx and alive(tank.ret.idx) then set_target(tank.ret.idx) end
+    tank.ret = nil
+    return false
+end
+
+-- Called every fight tick. Returns true when it acted (or a spell is still casting), so the caller waits.
+function tank.fight(now, hpp, mpp, target)
+    tank.loose = nil
+    if not cfg.tank_on then return false end
+    if tank_restore(now) then return true end
+    if now < tank.busy then return true end                     -- casting: don't move or we interrupt it
+    if following or now - tank.last < cfg.tank_gap or now - last_ability < 1.5 or now - last_ws < 2 then return false end
+    local set = status_set()
+
+    -- 1. Low HP: cures and defensive cooldowns, in list order
+    for _, e in ipairs(cfg.tank_low) do
+        if e.on and e.cmd and e.cmd ~= '' and hpp < (e.hp or 50) and tank_can(e.cmd, set, mpp, now) then
+            tank_fire(e.cmd, target, now); return true
+        end
+    end
+    -- 2. Buffs
+    if tank_buffs(now, set, mpp) then return true end
+    -- 3. Hate
+    local me = my_index()
+    local lost = mob_target(target) ~= me and mob_target(target) ~= 0
+    local function hate_on(idx, grab_only)
+        for _, e in ipairs(cfg.tank_hate) do
+            if e.on and e.cmd and e.cmd ~= '' and (not grab_only or e.grab) and tank_can(e.cmd, set, mpp, now) then
+                tank_fire(e.cmd, idx, now)
+                return true
+            end
+        end
+        return false
+    end
+    if lost and hate_on(target, false) then return true end        -- our mob turned to someone else: take it back
+    if cfg.tank_grab then
+        local m = loose_mob(target)
+        tank.loose = m
+        if m and hate_on(m, true) then
+            tank.ret = { idx = target, at = now + 1 }                 -- back to our own mob in a moment
+            return true
+        end
+    end
+    if not cfg.tank_hate_lost_only and hate_on(target, false) then return true end
+    return false
+end
+
+-- Between fights: keep buffs up. True while busy (so we don't run off mid-cast).
+function tank.idle(now, mpp)
+    if not cfg.tank_on then return false end
+    if now < tank.busy then return true end
+    if not cfg.tank_buff_idle or following or now - tank.last < cfg.tank_gap or now - last_ability < 1.5 then return false end
+    return tank_buffs(now, status_set(), mpp)
+end
+
+local function tank_debug()
+    local mj, ml, sj, sl = job_info()
+    say(string.format('Jobs: %s%d / %s%d. Tank mode %s.', JOB_NAMES[mj] or '?', ml, JOB_NAMES[sj] or '?', sl, cfg.tank_on and 'on' or 'off'))
+    local set = status_set()
+    for _, e in ipairs(cfg.tank_buffs) do
+        local ids, nm = buff_ids(e)
+        local have = false
+        if ids and set then for _, id in ipairs(ids) do if set[id] then have = true end end end
+        say(string.format('  %s -> "%s" ids %s, on me: %s', name_of(e.cmd), nm,
+            ids and table.concat(ids, ',') or 'not found', have and 'yes' or 'no'))
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -1089,7 +1396,9 @@ local function tick()
     local hpp, mpp = pty:GetMemberHPPercent(0), pty:GetMemberMPPercent(0)
     local ids, now = party_ids(), os.clock()
     local waiting = healer_hold()              -- watched party member is low on MP
-    if hpp < last_hpp then hurt_until = now + 6 end   -- lost HP just now: an attacker may be out of sight
+    care.refresh()
+    -- Lost HP just now: an attacker may be out of sight. (Not when a DoT is ticking: that is not an attacker.)
+    if hpp < last_hpp and not care.dot then hurt_until = now + 6 end
     last_hpp = hpp
 
     -- Resting -----------------------------------------------------------------
@@ -1101,7 +1410,7 @@ local function tick()
             set_state('idle')
             return
         end
-        local done = (hpp >= cfg.rest_stop or care.ignore_hp(hpp)) and (not cfg.use_mp or mpp >= cfg.mp_stop) and not waiting and not pet.needs_mp(mpp)
+        local done = (care.ignore_hp(hpp) or (hpp >= cfg.rest_stop and (not cfg.use_mp or mpp >= cfg.mp_stop) and not pet.needs_mp(mpp))) and not waiting
         if done then
             if mystat == 33 then cmd('/heal off') end
             set_state('stand')                 -- give the stand-up animation time to finish
@@ -1171,7 +1480,7 @@ local function tick()
         return
     end
 
-    local need_rest = (hpp < cfg.rest_start and not care.ignore_hp(hpp)) or (cfg.use_mp and mpp < cfg.mp_start) or pet.needs_mp(mpp)
+    local need_rest = (hpp < cfg.rest_start or (cfg.use_mp and mpp < cfg.mp_start) or pet.needs_mp(mpp)) and not care.ignore_hp(hpp)
 
     -- Idle: rest or choose a target ----------------------------------------------
     if state == 'idle' then
@@ -1193,7 +1502,7 @@ local function tick()
             end
         end
         if tclaim == 'ours' then care.active = false end
-        if (need_rest or waiting or care.active) and tclaim ~= 'ours' then
+        if (need_rest or waiting or care.active or care.wants(hpp, now)) and tclaim ~= 'ours' then
             -- Low HP/MP (or waiting for the healer) and nothing is attacking us: don't start another fight.
             -- Right after a kill we're still flagged engaged, so disengage and
             -- wait for that to clear before resting.
@@ -1209,6 +1518,7 @@ local function tick()
             end
         end
         if tclaim ~= 'ours' and pet.tick(now, mpp, false) then return end   -- get / heal the pet before pulling
+        if tclaim ~= 'ours' and tank.idle(now, mpp) then return end         -- tank: buffs up before the next pull
         tgt = t
         if tgt then
             pulls = 0
@@ -1376,6 +1686,7 @@ local function tick()
             stop_move(); tgt = nil; set_state('idle'); return
         end
         if pet.tick(now, mpp, true) then return end          -- heal the pet mid-fight
+        if cfg.combat_style ~= 3 and tank.fight(now, hpp, mpp, tgt) then return end   -- tank: cures, defence, buffs, hate
         -- Pet only style: walk to sending distance, stop, send the pet in, and stay out of the fight.
         -- If the pet is gone (died / released) this falls through and we fight it ourselves.
         if cfg.combat_style == 3 then
@@ -1668,10 +1979,10 @@ local function page_resting()
     end
 
     subheading('Damage over time')
-    check("Don't rest for HP while poisoned / Dia / Bio / burned etc.", 'rest_skip_dot')
-    note('Stops the sit / stand cycle: the DoT keeps your HP down. Below 30% HP it rests anyway. MP resting is unaffected.')
+    check("Don't rest while poisoned / Dia / Bio / burned etc.", 'rest_skip_dot')
+    note('Stops the sit / stand cycle: no resting (HP or MP) while a DoT is on you, you carry on hunting. Below 30% HP it rests anyway, until 45%. The cure / buff options below still run.')
 
-    subheading('Before resting')
+    subheading('Before resting (also runs when low on HP with a DoT on you)')
     if check('Cure myself before sitting down', 'care_on') then
         textbox('Cure command', 'care_cmd')
         slider('Cure until HP%', 'care_to', 30, 100)
@@ -1899,6 +2210,89 @@ local function page_pet()
     end
 end
 
+-- An editable list of commands: tick to switch on, remove, extra per-entry controls, and an Add box.
+local new_tank = { hate = { '' }, low = { '' }, buffs = { '' } }
+local function cmd_list(key, list, extra, make)
+    local remove
+    for idx, e in ipairs(list) do
+        imgui.PushID(key .. idx)
+        local on = { e.on }
+        if imgui.Checkbox(e.cmd or '?', on) then e.on = on[1]; mark_dirty() end
+        imgui.SameLine()
+        if imgui.SmallButton('remove') then remove = idx end
+        if idx > 1 then
+            imgui.SameLine()
+            if imgui.SmallButton('up') then list[idx], list[idx - 1] = list[idx - 1], list[idx]; mark_dirty() end
+        end
+        imgui.Indent(24)
+        extra(e)
+        imgui.Unindent(24)
+        imgui.PopID()
+    end
+    if remove then table.remove(list, remove); mark_dirty() end
+    imgui.InputText('###tnew' .. key, new_tank[key], 128)
+    imgui.SameLine()
+    if imgui.Button('Add###tadd' .. key) and new_tank[key][1] ~= '' then
+        list[#list + 1] = make(new_tank[key][1])
+        new_tank[key][1] = ''
+        mark_dirty()
+    end
+end
+
+local function page_tank()
+    heading('Tank')
+    check('Tank mode', 'tank_on')
+    note('Holds hate on what you fight, pulls mobs off party members, cures you and uses')
+    note('defensive abilities when HP is low, and keeps your buffs (shadows, Phalanx...) up.')
+    local mj, ml, sj, sl = job_info()
+    imgui.Text(string.format('Your jobs: %s%d / %s%d', JOB_NAMES[mj] or '?', ml, JOB_NAMES[sj] or '?', sl))
+    imgui.SameLine()
+    if imgui.SmallButton('Add suggested skills for my jobs') then tank.load_presets() end
+    note('Adds Provoke, Flash, Sentinel, Utsusemi, Curing Waltz etc. for your jobs. Remove what your level lacks.')
+    if cfg.combat_style == 3 then imgui.TextColored(C.muted, 'Off while the fighting style is Pet only.') end
+    if running and cfg.tank_on and tank.loose then
+        imgui.TextColored(C.accent, 'Loose mob: ' .. (mm():GetEntity():GetName(tank.loose) or '?'))
+    end
+
+    subheading('Hold hate')
+    note('Used on your target (in list order) once off cooldown. Tick "loose mobs" for ones with range.')
+    cmd_list('hate', cfg.tank_hate, function(e)
+        local g = { e.grab }
+        if imgui.Checkbox('Also on loose mobs', g) then e.grab = g[1]; mark_dirty() end
+    end, function(c) return { cmd = c, on = true, grab = kind_of(c) == 'ma' or c:find('Provoke') ~= nil } end)
+    note('e.g.  /ja "Provoke" <t>   /ma "Flash" <t>')
+    check('Only when my target turns away from me', 'tank_hate_lost_only')
+    if check('Pull mobs off party members', 'tank_grab') then
+        slider('...when they are within (yalms)', 'tank_grab_range', 5, 25)
+    end
+
+    subheading('Low HP: self cure and defensive abilities')
+    note('First in the list goes first. Each fires when your HP is below its number.')
+    cmd_list('low', cfg.tank_low, function(e)
+        local v = { e.hp or 50 }
+        if imgui.SliderInt('Use below HP%', v, 5, 95) then e.hp = v[1]; mark_dirty() end
+    end, function(c) return { cmd = c, on = true, hp = 50 } end)
+    note('e.g.  /ma "Cure III" <me>   /ja "Sentinel" <me>   /ja "Curing Waltz II" <me>')
+    slider('Only cast spells with MP% of at least', 'tank_min_mp', 0, 90)
+
+    subheading('Keep these buffs up')
+    note('Recast whenever the status is missing. The status is worked out from the name;')
+    note('type it yourself if not found (e.g. Crusade gives "Enmity Boost").')
+    cmd_list('buffs', cfg.tank_buffs, function(e)
+        local v = { e.buff or '' }
+        if imgui.InputText('Status name (blank = auto)', v, 64) then e.buff = v[1]; mark_dirty() end
+        local ids, nm = buff_ids(e)
+        if ids then note('Watching "' .. nm .. '"') else imgui.TextColored(C.muted, '"' .. nm .. '" not found: recast every 60 s') end
+    end, function(c) return { cmd = c, on = true, buff = '' } end)
+    note('e.g.  /ma "Utsusemi: Ni" <me>   /ma "Phalanx" <me>   /ma "Reprisal" <me>')
+    check('Also between fights (before pulling)', 'tank_buff_idle')
+
+    subheading('Timing')
+    slider('Seconds between tank actions', 'tank_gap', 1, 8)
+    slider('Hold still after a spell (s)', 'tank_cast_hold', 1, 8)
+    note('Tip: set the pull command to /ja "Provoke" <t> or /ma "Flash" <t> on the Attack page.  /lg tank checks buffs.')
+end
+
 local function page_window()
     heading('Window')
     local v = { cfg.alpha or 0.97 }
@@ -1919,6 +2313,7 @@ local CATEGORIES = {
     { 'Camp & Home', page_camp },
     { 'Routes',      page_routes },
     { 'Pet',         page_pet },
+    { 'Tank',        page_tank },
     { 'Window',      page_window },
 }
 local selected_cat = 1
@@ -2164,6 +2559,8 @@ ashita.events.register('command', 'lg_command', function(e)
         care_debug()
     elseif sub == 'pet' then
         pet_debug()
+    elseif sub == 'tank' then
+        tank_debug()
     elseif sub == 'axes' then
         check_axes((args[3] or ''):lower() == 'reset')
     elseif sub == 'calibrate' then

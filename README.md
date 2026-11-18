@@ -1,4 +1,4 @@
-# LuvlyGrinder v1.8
+# LuvlyGrinder v2.0
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -13,7 +13,7 @@ A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls t
 
 1. Type `/lg` to show or hide the window.
 2. Stand near the monsters you want to grind.
-3. The window has a menu down the left: **Monsters**, **Attack**, **Resting**, **Combat**, **Camp & Home** and **Routes**. Pick a page and its settings appear on the right.
+3. The window has a menu down the left: **Monsters**, **Attack**, **Resting**, **Combat**, **Camp & Home**, **Routes**, **Pet**, **Tank** and **Window**. Pick a page and its settings appear on the right.
 4. On **Monsters**, tick the names you want to hunt. Ticked names stay in the list even when they're out of range, so you can untick them. **Clear all ticks** empties the list, and **Add by name** ticks a monster before it's in range.
 5. On **Attack**, choose **Melee** or **Ranged**. Melee starts with the pull method set to Melee (just run up), which works for any class.
 6. Look at the other pages if you like, then tick **Enabled** at the top. Enabled, the state and the current target are always visible there.
@@ -30,6 +30,7 @@ To stop, untick **Enabled**.
 | `/lg resetpos` | Move the window to the top-left corner (0,0) |
 | `/lg buffs` | Print your status effect ids and whether the bot sees a DoT, Protect, Shell or Silence on you |
 | `/lg pet` | Print what the bot sees for your pet (job ids, pet name, HP) - useful for reporting problems |
+| `/lg tank` | Print your jobs and, for each tank buff, the status it watches and whether it is on you |
 | `/lg compact` | Switch between the full window and the small status window |
 | `/lg anchor` | Set the home-spot anchor at your position |
 | `/lg calibrate` | Re-detect how the bot walks to a spot |
@@ -81,6 +82,21 @@ All settings save automatically for each character. Enabled does not save (the b
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## What's new in 2.0
+
+- **Tank page**: tick **Tank mode** to tank with PLD, NIN, RUN, WAR or a tank sub job. Press **Add suggested skills for my jobs** to fill the lists for your main and sub job (Provoke, Flash, Shield Bash, Sentinel, Rampart, Invincible, the best Cure or Curing Waltz you have, Utsusemi, Phalanx, Reprisal, Crusade, Third Eye...). Skills you don't have are left out where the game can tell, so check the lists and remove anything your level can't use yet. Each list takes any command, and **up** moves an entry higher (higher goes first).
+  - **Hold hate**: the hate tools are used on your target once off cooldown. If your target turns to someone else, they go first to take it back. With **Pull mobs off party members**, a mob attacking someone else in the party (not your pet) within the set range gets a hate tool ticked *Also on loose mobs* (Provoke, Flash), then the bot goes back to its own target. It fights the loose mob next, because it is now on you. **Only when my target turns away from me** saves the hate tools for when they're needed.
+  - **Low HP: self cure and defensive abilities**: each entry fires mid-fight when your HP is below its number, first in the list first. Spells need the MP% you set. Nothing is cast while silenced, asleep, stunned and so on, and job abilities aren't used under Amnesia.
+  - **Keep these buffs up**: recast when the status is missing, in fights and (if ticked) between fights before pulling. The status comes from the spell name (Utsusemi gives Copy Image, Crusade gives Enmity Boost). Type it in **Status name** if the page says it wasn't found. If 3 casts don't make the status appear, the bot skips that buff for 5 minutes and says so in chat.
+  - The bot stands still for a moment after a tank spell so the cast isn't interrupted.
+  - Tip: on the Attack page, use `/ja "Provoke" <t>` or `/ma "Flash" <t>` as the pull command.
+- Status effects with ids above 255 (Reprisal, Copy Image (2) and up, and others) are now seen. This affects `/lg buffs` too.
+
+## What's new in 1.9
+
+- **DoT rest fix**: *Don't rest while poisoned...* now skips resting completely (HP and MP) while a DoT is on you, and a ticking DoT is no longer mistaken for an unseen attacker (that was making the bot stand up from rests). Below 30% HP it still rests, and carries on resting until 45% so it can't flip back and forth.
+- **Cure with a DoT**: if you have the cure / Protect / Shell options on and your HP is below the rest level while a DoT stops the rest, it now casts them anyway before carrying on hunting. After that it leaves it alone for 30 seconds rather than casting on repeat.
 
 ## What's new in 1.8
 
