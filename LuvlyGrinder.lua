@@ -95,7 +95,9 @@ local defaults = T{
     tank_hate_lost_only = false,       -- only use hate tools when the mob is not attacking us
     tank_grab   = true,                -- pull mobs that are attacking a party member onto us
     tank_grab_range = 17,              -- ...when they are this close (Provoke reaches about 17.8)
-    tank_buff_idle = true,             -- keep the buffs up between fights too
+    tank_buff_idle = true,
+    tank_hold   = false,               -- hold my spot: don't chase mobs, bring them in with hate tools
+    tank_hold_chase = 20,              -- ...but go to a mob that hits us from out of reach for this long (0 = never)             -- keep the buffs up between fights too
     tank_min_mp = 10,                  -- tank spells (/ma) need at least this MP%
     tank_gap    = 2,                   -- seconds between tank actions
     tank_cast_hold = 3,                -- hold still this long after a tank spell so it isn't interrupted
@@ -362,11 +364,32 @@ local function set_anchor()
 end
 
 -- Distance (flat, yalms) from the anchor to an entity.
+local function spot_dist(p, i)
+    local x, b = hpos(i)
+    local dx, dz = x - p.x, b - p.z
+    return math.sqrt(dx * dx + dz * dz)
+end
 local function anchor_dist(i)
     if not anchor then return nil end
-    local x, b = hpos(i)
-    local dx, dz = x - anchor.x, b - anchor.z
-    return math.sqrt(dx * dx + dz * dz)
+    return spot_dist(anchor, i)
+end
+
+-- Tank "hold my spot": stand still in fights and let the mobs come (so the damage dealers can stay back).
+-- The spot is the anchor when that is in use, else where the bot was started (or "Hold here").
+local hs = { spot = nil, TOL = 3 }   -- TOL: walk back to the spot when further than this (yalms)
+hs.dist = spot_dist
+function hs.on() return cfg.tank_on and cfg.tank_hold and cfg.combat_style ~= 3 end
+function hs.set()
+    local me = my_index()
+    if me == 0 then return end
+    local x, y, h = pos3(me)
+    hs.spot = make_anchor(x, y, h, my_zone())
+end
+function hs.home()
+    if not hs.on() or ground_b == nil or os.clock() < anchor_giveup then return nil end
+    if anchor_active() then return anchor end
+    if hs.spot and hs.spot.zone == my_zone() then return hs.spot end
+    return nil
 end
 
 -- Routes: record points as you walk, patrol them later --------------------------------
@@ -663,7 +686,9 @@ local function pick_target(filter)
     local now = os.clock()
     for _, c in ipairs(scan()) do
         local in_leash = c.claim == 'ours' or c.ad == nil or c.ad <= cfg.leash_radius
-        local wanted = (cfg.selected[c.name] and not (cfg.camp_mode and c.claim ~= 'ours')) or c.claim == 'ours'
+        -- Free mobs: ticked, not in camp mode, and when holding a spot only ones we can pull from here
+        local wanted = c.claim == 'ours' or (cfg.selected[c.name] and not cfg.camp_mode
+            and (not hs.on() or (cfg.pull_mode ~= 3 and c.d <= cfg.pull_range)))
         if wanted and c.claim ~= 'theirs' and in_leash and (blacklist[c.index] or 0) < now
            and (not filter or filter(c)) then
             local score = c.d - (c.claim == 'ours' and 1000 or 0)
@@ -1102,7 +1127,7 @@ end
 --------------------------------------------------------------------------------
 local JOB_NAMES = { 'WAR', 'MNK', 'WHM', 'BLM', 'RDM', 'THF', 'PLD', 'DRK', 'BST', 'BRD', 'RNG',
                     'SAM', 'NIN', 'DRG', 'SMN', 'BLU', 'COR', 'PUP', 'DNC', 'SCH', 'GEO', 'RUN' }
-local tank = { last = 0, busy = 0, used = {}, fails = {}, off = {}, ret = nil, loose = nil }
+local tank = { last = 0, busy = 0, used = {}, fails = {}, off = {}, ret = nil, loose = nil, far_idx = nil, far_t = 0 }
 
 -- Status ids we know for sure; the game's own buff names (read below) fill in the rest.
 local KNOWN_BUFFS = { ['copy image'] = { 66, 444, 445, 446 }, ['protect'] = { 40 }, ['shell'] = { 41 },
@@ -1255,7 +1280,7 @@ local function tank_fire(c, target, now)
 end
 
 -- What a mob is attacking (entity index), or 0.
-local function mob_target(i)
+function tank.target_of(i)
     local ok, t = pcall(function() return mm():GetEntity():GetTargetedIndex(i) end)
     return (ok and type(t) == 'number') and t or 0
 end
@@ -1266,7 +1291,7 @@ local function loose_mob(except)
     local ent, best, bd = mm():GetEntity(), nil, 999
     for _, c in ipairs(scan()) do
         if c.index ~= except and c.claim ~= 'theirs' and c.d <= cfg.tank_grab_range and ent:GetStatus(c.index) == 1 then
-            local t = mob_target(c.index)
+            local t = tank.target_of(c.index)
             if t ~= 0 and t ~= me and t ~= own_pet and party_idx[t] and c.d < bd then best, bd = c.index, c.d end
         end
     end
@@ -1331,7 +1356,10 @@ function tank.fight(now, hpp, mpp, target)
     if tank_buffs(now, set, mpp) then return true end
     -- 3. Hate
     local me = my_index()
-    local lost = mob_target(target) ~= me and mob_target(target) ~= 0
+    local lost = tank.target_of(target) ~= me and tank.target_of(target) ~= 0
+    local td = dist(target)
+    local near = td <= cfg.tank_grab_range                           -- hate tools can reach it
+    local far = td > cfg.melee_range + 2                             -- out of melee: only the ranged ones
     local function hate_on(idx, grab_only)
         for _, e in ipairs(cfg.tank_hate) do
             if e.on and e.cmd and e.cmd ~= '' and (not grab_only or e.grab) and tank_can(e.cmd, set, mpp, now) then
@@ -1341,7 +1369,7 @@ function tank.fight(now, hpp, mpp, target)
         end
         return false
     end
-    if lost and hate_on(target, false) then return true end        -- our mob turned to someone else: take it back
+    if near and lost and hate_on(target, far) then return true end        -- our mob turned to someone else: take it back
     if cfg.tank_grab then
         local m = loose_mob(target)
         tank.loose = m
@@ -1350,7 +1378,7 @@ function tank.fight(now, hpp, mpp, target)
             return true
         end
     end
-    if not cfg.tank_hate_lost_only and hate_on(target, false) then return true end
+    if near and not cfg.tank_hate_lost_only and hate_on(target, far) then return true end
     return false
 end
 
@@ -1397,6 +1425,10 @@ local function tick()
     local ids, now = party_ids(), os.clock()
     local waiting = healer_hold()              -- watched party member is low on MP
     care.refresh()
+    if hs.on() and not anchor_active() and (not hs.spot or hs.spot.zone ~= my_zone()) then
+        hs.set()
+        say('Tank: holding this spot. Mobs will be brought to you.')
+    end
     -- Lost HP just now: an attacker may be out of sight. (Not when a DoT is ticking: that is not an attacker.)
     if hpp < last_hpp and not care.dot then hurt_until = now + 6 end
     last_hpp = hpp
@@ -1467,15 +1499,21 @@ local function tick()
             say(msg .. ' Hunting from here for a minute.')
             set_state('idle')
         end
-        if not anchor_active() then stop_move(); set_state('idle'); return end
-        local _, c = pick_target()
-        -- something on us, or a target between us and home: hunt it instead of running past it
-        if c == 'ours' or pick_target(on_the_way_filter(me)) then stop_move(); set_state('idle'); return end
-        local ad = anchor_dist(me)
-        if ad <= ANCHOR_TOL then stop_move(); set_state('idle'); return end
+        local home = hs.home()
+        if home then
+            -- Tank holding a spot: walk straight back (a mob on us just follows), then fight there.
+            if hs.dist(home, me) <= hs.TOL then stop_move(); set_state('idle'); return end
+        else
+            if not anchor_active() then stop_move(); set_state('idle'); return end
+            home = anchor
+            local _, c = pick_target()
+            -- something on us, or a target between us and home: hunt it instead of running past it
+            if c == 'ours' or pick_target(on_the_way_filter(me)) then stop_move(); set_state('idle'); return end
+            if anchor_dist(me) <= ANCHOR_TOL then stop_move(); set_state('idle'); return end
+        end
         if now - t_state > 90 then giveup("Couldn't reach the anchor."); return end
 
-        local st, msg = walk_step(anchor.x, anchor.z, me, now)
+        local st, msg = walk_step(home.x, home.z, me, now)
         if st == 'failed' then giveup(msg) end
         return
     end
@@ -1486,7 +1524,18 @@ local function tick()
     if state == 'idle' then
         stop_move()                            -- never carry auto-run into the idle decision
         local t, tclaim = pick_target()
-        if tclaim ~= 'ours' and anchor_active() and anchor_dist(me) > ANCHOR_TOL then
+        local home = hs.home()
+        if home and hs.dist(home, me) > hs.TOL and not (t and dist(t) <= cfg.melee_range + 2) then
+            -- Tank off its spot (chased a caster, knocked back...): go back and let mobs follow.
+            if mystat == 1 then
+                if now - last_attack > 1 then cmd('/attack off'); last_attack = now end
+                return
+            end
+            ret = { d = nil, t = now, fails = 0, good = 0, rung = 1 }
+            set_state('return')
+            return
+        end
+        if not home and tclaim ~= 'ours' and anchor_active() and anchor_dist(me) > ANCHOR_TOL then
             local bt, bclaim = pick_target(on_the_way_filter(me))
             if bt then
                 t, tclaim = bt, bclaim         -- a target on the way home: take it first
@@ -1669,6 +1718,8 @@ local function tick()
             cmd(cfg.pull_mode == 2 and '/ra <t>' or cfg.pull_cmd)
             pulls = pulls + 1
             set_state('pull')
+        elseif hs.on() then
+            stop_move(); tgt = nil; set_state('idle')   -- holding a spot: don't walk out to it
         else
             move_to(tgt)
         end
@@ -1687,6 +1738,20 @@ local function tick()
         end
         if pet.tick(now, mpp, true) then return end          -- heal the pet mid-fight
         if cfg.combat_style ~= 3 and tank.fight(now, hpp, mpp, tgt) then return end   -- tank: cures, defence, buffs, hate
+        -- Tank holding a spot: don't chase. Only go to a mob that keeps hitting us from out of reach (casters, archers).
+        local hold = hs.on()
+        if hold then
+            local reach = cfg.combat_style == 2 and cfg.ranged_dist + 3 or cfg.melee_range + 1.5
+            if tgt ~= tank.far_idx or d <= reach or tank.target_of(tgt) ~= me then tank.far_idx, tank.far_t = tgt, now end
+            if cfg.tank_hold_chase > 0 and now - tank.far_t >= cfg.tank_hold_chase then hold = false end
+            -- Off the spot with nothing in reach (knocked back, or after chasing): walk back, the mob follows.
+            local home = hs.home()
+            if hold and home and d > reach and not following and hs.dist(home, me) > hs.TOL then
+                ret = { d = nil, t = now, fails = 0, good = 0, rung = 1 }
+                set_state('return')
+                return
+            end
+        end
         -- Pet only style: walk to sending distance, stop, send the pet in, and stay out of the fight.
         -- If the pet is gone (died / released) this falls through and we fight it ourselves.
         if cfg.combat_style == 3 then
@@ -1710,8 +1775,8 @@ local function tick()
         -- Ranged style: close to shooting distance, then shoot or cast on repeat. Never melee.
         if cfg.combat_style == 2 then
             if following then
-                if d <= cfg.ranged_dist and now - turn_t >= TURN_HOLD then stop_move() end
-            elseif d > cfg.ranged_dist + 3 then
+                if (d <= cfg.ranged_dist or hold) and now - turn_t >= TURN_HOLD then stop_move() end
+            elseif d > cfg.ranged_dist + 3 and not hold then
                 move_to(tgt)
             end
             if not following and d <= cfg.ranged_dist + 3 and not is_faced(tgt, now) then
@@ -1740,9 +1805,9 @@ local function tick()
         end
 
         if following then
-            if d <= cfg.melee_range then stop_move() end
+            if d <= cfg.melee_range or (hold and d > cfg.melee_range + 1.5) then stop_move() end
         elseif d > cfg.melee_range + 1.5 then
-            move_to(tgt)
+            if not hold then move_to(tgt) end         -- holding a spot: wait for it to come to us
         elseif mystat == 1 and now >= face_next then
             -- In range but maybe not facing it: a quick auto-run nudge turns us
             -- toward the mob (the tick above stops it again next time round).
@@ -2055,6 +2120,8 @@ local function page_camp()
     heading('Camp & Home')
     check('Camp mode: let someone else pull', 'camp_mode')
     if cfg.camp_mode then note('Never pulls. Fights what the party pulls or what attacks us.') end
+    note('The anchor is where you go back to between fights. To stay put during fights too')
+    note('(mobs brought to you), use Hold my spot on the Tank page.')
 
     subheading('Home spot')
     if check('Run back to the anchor and hunt around it', 'leash_on') then
@@ -2255,15 +2322,36 @@ local function page_tank()
     end
 
     subheading('Hold hate')
-    note('Used on your target (in list order) once off cooldown. Tick "loose mobs" for ones with range.')
+    note('Used on your target (in list order) once off cooldown. Tick "loose mobs" for ones with range;')
+    note('only those are used on a mob that is not next to you.')
     cmd_list('hate', cfg.tank_hate, function(e)
         local g = { e.grab }
         if imgui.Checkbox('Also on loose mobs', g) then e.grab = g[1]; mark_dirty() end
     end, function(c) return { cmd = c, on = true, grab = kind_of(c) == 'ma' or c:find('Provoke') ~= nil } end)
     note('e.g.  /ja "Provoke" <t>   /ma "Flash" <t>')
     check('Only when my target turns away from me', 'tank_hate_lost_only')
-    if check('Pull mobs off party members', 'tank_grab') then
-        slider('...when they are within (yalms)', 'tank_grab_range', 5, 25)
+    check('Pull mobs off party members', 'tank_grab')
+    slider('Hate tools reach (yalms)', 'tank_grab_range', 5, 25)
+    note('Provoke reaches about 17, Flash about 20.')
+
+    subheading('Stay in place')
+    if check("Hold my spot: don't chase mobs, bring them to me", 'tank_hold') then
+        local me = my_index()
+        if anchor_active() then
+            imgui.Text(string.format('Holding at the anchor, %.0f yalms away', me ~= 0 and anchor_dist(me) or 0))
+        elseif hs.spot and hs.spot.zone == my_zone() then
+            imgui.Text(string.format('Holding a spot %.0f yalms away', me ~= 0 and hs.dist(hs.spot, me) or 0))
+        else
+            note('The spot is where you start the bot (or the anchor, if you use one).')
+        end
+        if imgui.Button('Hold here') then
+            if anchor_active() then set_anchor() else hs.set() end
+        end
+        slider('Go to a mob hitting me from out of reach after (s)', 'tank_hold_chase', 0, 60)
+        note('0 = never. For casters and archers that never come to you; you walk back afterwards.')
+        note('Mobs are brought in with the hate tools above. Free mobs are only pulled from')
+        note('where you stand (Attack page: spell / ranged pull, e.g. /ja "Provoke" <t>).')
+        note('With the Melee pull it only fights what the party pulls or what attacks you.')
     end
 
     subheading('Low HP: self cure and defensive abilities')
@@ -2353,7 +2441,7 @@ end
 
 local function set_running(on)
     if on then
-        if rec then say('Finish or cancel the route recording first.') else running = true end
+        if rec then say('Finish or cancel the route recording first.') else running = true; hs.spot = nil end
     else
         stop_all()
     end
@@ -2469,11 +2557,7 @@ local function draw_ui()
         -- Always-visible status strip
         local en = { running }
         if imgui.Checkbox('Enabled', en) then
-            if en[1] then
-                if rec then say('Finish or cancel the route recording first.') else running = true end
-            else
-                stop_all()
-            end
+            set_running(en[1])
         end
         imgui.SameLine()
         if imgui.Button('Compact view') then cfg.compact = true; mark_dirty() end
@@ -2536,7 +2620,7 @@ ashita.events.register('command', 'lg_command', function(e)
     e.blocked = true
     local sub = (args[2] or ''):lower()
     if sub == 'start' then
-        if rec then say('Finish or cancel the route recording first.') else running = true end
+        set_running(true)
     elseif sub == 'stop' then
         stop_all()
     elseif sub == 'anchor' then
