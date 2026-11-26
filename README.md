@@ -1,4 +1,4 @@
-# LuvlyGrinder v2.0
+# LuvlyGrinder v2.1
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -83,6 +83,12 @@ All settings save automatically for each character. Enabled does not save (the b
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## What's new in 2.1
+
+- **No more walking into the mob mid-fight**: the bot stops running the moment your first swing goes off, so a big mob you can hit from further away isn't walked into. It used to keep going until it reached **Melee range**. The facing nudge only happens when no swing has gone off for a few seconds, rather than every 4 seconds.
+- **Casting isn't interrupted by movement**: while you're casting a spell, shooting or using an item (yours or the bot's, typed or from a macro), the bot doesn't move. That covers fights, pulling, walking a route and heading back to the anchor. It carries on once the game says the action finished or was interrupted.
+- Weapon skills now fire at any distance your swings reach, not only within Melee range.
 
 ## What's new in 2.0
 

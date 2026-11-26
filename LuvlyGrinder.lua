@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '2.0'
+addon.version = '2.1'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -144,7 +144,13 @@ local t_state  = 0
 local pulls    = 0
 local following = false
 local follow_goal = nil
-local last_scan, last_tick, last_attack, last_ws, face_next = 0, 0, 0, 0, 0
+local last_scan, last_tick, last_attack, last_ws = 0, 0, 0, 0
+-- What we're doing, read from the game's action packets (see the packet events at the bottom):
+--   until_t        don't move before this: a spell / ranged shot / item is going (moving interrupts it)
+--   hit_t, hit_d   when our last melee swing went off, and how far the mob was (that is our reach on it)
+--   hit_idx        which mob that swing was on
+--   face           next time we may nudge toward the mob to face it;  nudge = a nudge run is going
+local act = { until_t = 0, hit_t = 0, hit_d = nil, hit_idx = nil, face = 0, nudge = false }
 local turn_t = 0         -- when we last started a short run just to turn toward a mob before pulling
 local TURN_HOLD = 0.8    -- keep that run going this long (seconds) so the turn can finish
 local stats = { kills = 0, secs = 0, last = nil }   -- session stats for the compact window
@@ -1491,6 +1497,12 @@ local function tick()
         return
     end
 
+    -- Casting / shooting / using an item: don't walk off (it would interrupt it)
+    if now < act.until_t and (state == 'patrol' or state == 'return' or state == 'approach') then
+        stop_move()
+        return
+    end
+
     -- Running back to the anchor ------------------------------------------------------
     if state == 'return' then
         local function giveup(msg)
@@ -1572,7 +1584,7 @@ local function tick()
         if tgt then
             pulls = 0
             if cfg.pull_mode == 3 or tclaim == 'ours' or cfg.combat_style >= 2 then
-                face_next = 0
+                act.face = 0
                 set_state('fight')
             else
                 set_state('approach')
@@ -1696,7 +1708,7 @@ local function tick()
     if claim == 'free' and (state == 'approach' or state == 'pull') then
         local t2, c2 = pick_target()
         if c2 == 'ours' and t2 ~= tgt then
-            stop_move(); tgt = t2; face_next = 0; set_state('fight'); return
+            stop_move(); tgt = t2; act.face = 0; set_state('fight'); return
         end
     end
 
@@ -1726,7 +1738,7 @@ local function tick()
 
     elseif state == 'pull' then
         if claim == 'ours' or ent:GetStatus(tgt) == 1 then
-            face_next = 0                          -- face it as soon as the fight starts
+            act.face = 0                          -- face it as soon as the fight starts
             set_state('fight')
         elseif now - t_state > cfg.pull_wait then
             if pulls >= cfg.max_pulls then abandon() else set_state('approach') end
@@ -1752,6 +1764,11 @@ local function tick()
                 return
             end
         end
+        local busy = now < act.until_t               -- casting / shooting / using an item: stand still
+        -- Melee reach depends on the mob's size. Once one of our swings goes off on it, that distance is close enough.
+        local landed = act.hit_idx == tgt
+        local reach = cfg.melee_range + 1.5
+        if landed and act.hit_d then reach = math.max(reach, act.hit_d + 1) end
         -- Pet only style: walk to sending distance, stop, send the pet in, and stay out of the fight.
         -- If the pet is gone (died / released) this falls through and we fight it ourselves.
         if cfg.combat_style == 3 then
@@ -1774,12 +1791,14 @@ local function tick()
         pet.attack(now, tgt)
         -- Ranged style: close to shooting distance, then shoot or cast on repeat. Never melee.
         if cfg.combat_style == 2 then
-            if following then
+            if busy then
+                stop_move()
+            elseif following then
                 if (d <= cfg.ranged_dist or hold) and now - turn_t >= TURN_HOLD then stop_move() end
             elseif d > cfg.ranged_dist + 3 and not hold then
                 move_to(tgt)
             end
-            if not following and d <= cfg.ranged_dist + 3 and not is_faced(tgt, now) then
+            if not following and not busy and d <= cfg.ranged_dist + 3 and not is_faced(tgt, now) then
                 turn_t = now
                 move_to(tgt)                            -- turn to face it before shooting/casting
                 return
@@ -1804,21 +1823,26 @@ local function tick()
             last_attack = now
         end
 
-        if following then
-            if d <= cfg.melee_range or (hold and d > cfg.melee_range + 1.5) then stop_move() end
-        elseif d > cfg.melee_range + 1.5 then
-            if not hold then move_to(tgt) end         -- holding a spot: wait for it to come to us
-        elseif mystat == 1 and now >= face_next then
-            -- In range but maybe not facing it: a quick auto-run nudge turns us
-            -- toward the mob (the tick above stops it again next time round).
+        if busy then
+            stop_move()                                -- never walk into our own spell / item
+        elseif following then
+            -- Stop at melee range, or the moment a swing goes off (we're close enough, whatever the mob's size),
+            -- or when a facing nudge has had half a second.
+            if d <= cfg.melee_range or (landed and now - act.hit_t < 1) or (hold and d > reach)
+               or (act.nudge and now - turn_t >= 0.5) then stop_move() end
+        elseif d > reach then
+            if not hold then move_to(tgt); act.nudge = false end   -- holding a spot: wait for it to come to us
+        elseif mystat == 1 and now >= act.face and not (landed and now - act.hit_t < 6) then
+            -- Engaged and in reach but no swing for a while: maybe not facing it. A short nudge turns us.
             move_to(tgt)
-            face_next = now + 4
+            turn_t, act.nudge = now, true
+            act.face = now + 4
         end
 
         -- Weapon skill ------------------------------------------------------------
         use_abilities(now, mystat == 1 or cfg.combat_style == 2)
 
-        if cfg.ws_on and mystat == 1 and not following and d <= cfg.melee_range + 1
+        if cfg.ws_on and mystat == 1 and not following and not busy and d <= reach
            and now - last_ability > 1.5
            and pty:GetMemberTP(0) >= cfg.ws_tp
            and ent:GetHPPercent(tgt) >= cfg.ws_min_hp
@@ -2612,6 +2636,48 @@ ashita.events.register('d3d_present', 'lg_present', function()
         dirty_at = nil
         settings.save()
     end
+end)
+
+-- Action packets: know when we're casting (so we don't walk and interrupt it) and when our swings go off.
+-- Bits are packed low bit first; pos counts from the start of the packet.
+local function pbits(s, pos, len)
+    local v = 0
+    for k = 0, len - 1 do
+        local p = pos + k
+        local byte = s:byte(math.floor(p / 8) + 1) or 0
+        if bit.band(byte, bit.lshift(1, p % 8)) ~= 0 then v = v + 2 ^ k end
+    end
+    return v
+end
+
+ashita.events.register('packet_out', 'lg_packet_out', function(e)
+    if not running then return end
+    local now = os.clock()
+    if e.id == 0x1A and e.size >= 12 then                    -- action: 0x03 = cast a spell, 0x10 = ranged attack
+        local cat = (e.data:byte(0x0B) or 0) + (e.data:byte(0x0C) or 0) * 256
+        if cat == 0x03 or cat == 0x10 then act.until_t = math.max(act.until_t, now + 3) end
+    elseif e.id == 0x37 then                                  -- use an item
+        act.until_t = math.max(act.until_t, now + 3)
+    end
+end)
+
+ashita.events.register('packet_in', 'lg_packet_in', function(e)
+    if e.id ~= 0x28 or not running then return end
+    local ok = pcall(function()
+        local d = e.data
+        local actor = d:byte(6) + d:byte(7) * 0x100 + d:byte(8) * 0x10000 + d:byte(9) * 0x1000000
+        if actor ~= mm():GetParty():GetMemberServerId(0) then return end
+        local now, cat = os.clock(), pbits(d, 82, 4)
+        if cat == 1 then                                      -- our melee round went off: we're in reach
+            act.hit_t, act.hit_idx = now, tgt
+            act.hit_d = tgt and dist(tgt) or nil
+        elseif cat == 8 or cat == 9 or cat == 12 then         -- spell / item / ranged: started, or interrupted
+            if pbits(d, 86, 16) == 28787 then act.until_t = now + 0.3
+            else act.until_t = now + 15 end                   -- started: hold until it finishes (capped)
+        elseif cat == 4 or cat == 5 or cat == 2 then          -- spell / item / ranged finished
+            act.until_t = now + 0.3
+        end
+    end)
 end)
 
 ashita.events.register('command', 'lg_command', function(e)
