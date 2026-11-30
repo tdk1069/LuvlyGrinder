@@ -1,4 +1,4 @@
-# LuvlyGrinder v2.1
+# LuvlyGrinder v2.2
 
 A simple low-level grinding bot for Ashita v4. It scans nearby monsters, pulls the ones you pick, melees them to death, rests, and repeats.
 
@@ -64,7 +64,7 @@ All settings save automatically for each character. Enabled does not save (the b
 - **Pull from**: how far away to stop for a spell or ranged pull.
   Before a spell or ranged pull, and before ranged shots, the bot turns to face the monster. It takes a short step toward it first (about 0.8 seconds, set by `TURN_HOLD` in the script), so you don't get "Unable to see" when the monster is behind you.
 - **Ranged style**: the bot walks to your chosen distance, then shoots or casts on repeat and never melees. **Attack with** is either a ranged attack (`/ra`) or a spell or ability command such as `/ma "Stone" <t>`. **Attack from** is the distance it stands at, and **Seconds between attacks** is the gap between shots (raise it for slow casts).
-- **Ammo** (ranged attack only): tick **Re-equip ammo when it runs out**. When the ammo slot empties, the bot equips more with `/equip ammo "Name"`, using the ammo that was equipped before, or the name you type. It looks in your inventory and wardrobes. If there's none left, it says so in chat and stops. Ammo in a Mog Satchel or Sack can't be equipped, so keep it in your inventory or a wardrobe.
+- **Ammo** (ranged attacks, and the *Ranged attack* pull method): tick **Re-equip ammo when it runs out**. When the ammo slot empties, the bot equips more with `/equip ammo "Name"`, using the ammo that was equipped before, or the name you type. It looks in your inventory and wardrobes. If there's none left, it says so in chat and stops. Ammo in a Mog Satchel or Sack can't be equipped, so keep it in your inventory or a wardrobe.
 - **Routes**: record a path, then let the bot patrol it and fight what it meets, instead of running mob to mob. See the next section.
 - **Rest below HP%**: don't start a new fight below this.
 - **Rest until HP%**: stop resting at this.
@@ -83,6 +83,11 @@ All settings save automatically for each character. Enabled does not save (the b
 - The first time it heads home, it tries a few ways of walking to a spot (a few seconds each) and remembers the one that works. You'll see a chat line when it finds one. Use **Re-detect walking** or `/lg calibrate` if it ever stops working.
 - If you used an older version, press **Set anchor here** again. Anchors saved by versions before 0.6 are ignored.
 - If the bot can't get back to the anchor (blocked by a wall, say), it tells you in chat and hunts from where it is for a minute before trying again.
+
+## What's new in 2.2
+
+- **Ammo for ranged pulls**: with the Melee style and *Pull method: Ranged attack*, the Attack page now has the **Ammo** options too. When the ammo slot empties, the bot equips more of the same before the next pull. If none is left, it says so in chat and stops, as the Ranged style already did.
+- The last ammo you had equipped is remembered across addon reloads, so *Blank = the same ammo* still works after a reload with an empty slot.
 
 ## What's new in 2.1
 

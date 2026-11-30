@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '2.1'
+addon.version = '2.2'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -44,8 +44,9 @@ local defaults = T{
     ranged_cmd  = '/ma "Stone" <t>',
     ranged_dist = 12,                  -- stand this far from the mob and shoot/cast
     ranged_delay = 3,                  -- seconds between shots/casts
-    ammo_on     = true,                -- re-equip ammo when the slot runs empty (/ra only)
+    ammo_on     = true,                -- re-equip ammo when the slot runs empty (/ra shots and /ra pulls)
     ammo_name   = '',                  -- blank = the ammo that was equipped before
+    ammo_last   = '',                  -- the last ammo we saw equipped (kept across reloads)
     route_on    = false,               -- patrol a recorded route instead of hunting mob to mob
     route_name  = '',
     wait_on     = false,               -- routes: after some passes with no kill, sit and let mobs respawn
@@ -851,18 +852,27 @@ local function count_item(id)
     return total
 end
 
+-- Do we shoot with /ra? (Ranged style with ranged attacks, or the melee style's Ranged attack pull.)
+local function uses_ra()
+    return (cfg.combat_style == 2 and cfg.ranged_kind == 1) or (cfg.combat_style == 1 and cfg.pull_mode == 2)
+end
+
 -- True when we can shoot now; otherwise sorts out the ammo (equip more, or stop when none left).
 local function ensure_ammo(now)
-    if cfg.ranged_kind ~= 1 or not cfg.ammo_on then return true end
+    if not uses_ra() or not cfg.ammo_on then return true end
     local id = equipped_ammo()
     if id then
-        if id ~= ammo.id then ammo.id, ammo.name = id, item_name(id) end
+        if id ~= ammo.id then
+            ammo.id, ammo.name = id, item_name(id)
+            if ammo.name and ammo.name ~= cfg.ammo_last then cfg.ammo_last = ammo.name; mark_dirty() end
+        end
         ammo.tries = 0
         return true
     end
     -- the slot is empty: work out what should go in it
     local name, want = cfg.ammo_name, nil
-    if name ~= '' then want = item_id_by_name(name) else name, want = ammo.name, ammo.id end
+    if name == '' then name = ammo.name or cfg.ammo_last end      -- blank: the same ammo as before
+    if name and name ~= '' then want = ammo.name == name and ammo.id or item_id_by_name(name) end
     if not name or not want then
         if now - ammo.last > 10 then
             ammo.last = now
@@ -1726,6 +1736,7 @@ local function tick()
                 move_to(tgt)                            -- a short run toward it turns us; stopped after TURN_HOLD
                 return
             end
+            if cfg.pull_mode == 2 and not ensure_ammo(now) then return end   -- equipping more ammo first
             set_target(tgt)
             cmd(cfg.pull_mode == 2 and '/ra <t>' or cfg.pull_cmd)
             pulls = pulls + 1
@@ -2000,6 +2011,20 @@ end
 local STYLES = { 'Melee', 'Ranged', 'Pet only' }
 local RANGED_KINDS = { 'Ranged attack (/ra)', 'Spell / ability' }
 
+local function ammo_ui()
+    subheading('Ammo')
+    if check('Re-equip ammo when it runs out', 'ammo_on') then
+        textbox('Ammo to equip', 'ammo_name')
+        note('Blank = the same ammo that was equipped before.')
+        local ok, id, count = pcall(equipped_ammo)
+        if ok and id then
+            imgui.Text(string.format('Equipped: %s x%d', item_name(id) or ('#' .. id), count or 0))
+        else
+            note('No ammo equipped right now.')
+        end
+    end
+end
+
 local function page_attack()
     heading('Attack')
     if imgui.BeginCombo('Fighting style', STYLES[cfg.combat_style]) then
@@ -2030,19 +2055,7 @@ local function page_attack()
         if cfg.ranged_kind == 2 then textbox('Command', 'ranged_cmd') end
         slider('Attack from (yalms)', 'ranged_dist', 5, 24)
         slider('Seconds between attacks', 'ranged_delay', 1, 10)
-        if cfg.ranged_kind == 1 then
-            subheading('Ammo')
-            if check('Re-equip ammo when it runs out', 'ammo_on') then
-                textbox('Ammo to equip', 'ammo_name')
-                note('Blank = the same ammo that was equipped before.')
-                local ok, id, count = pcall(equipped_ammo)
-                if ok and id then
-                    imgui.Text(string.format('Equipped: %s x%d', item_name(id) or ('#' .. id), count or 0))
-                else
-                    note('No ammo equipped right now.')
-                end
-            end
-        end
+        if cfg.ranged_kind == 1 then ammo_ui() end
     else
         if imgui.BeginCombo('Pull method', PULL_MODES[cfg.pull_mode][1]) then
             for i, m in ipairs(PULL_MODES) do
@@ -2054,6 +2067,7 @@ local function page_attack()
         imgui.Spacing()
         if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
         if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
+        if cfg.pull_mode == 2 then ammo_ui() end
     end
 end
 
