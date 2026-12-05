@@ -1,6 +1,6 @@
 addon.name    = 'LuvlyGrinder'
 addon.author  = 'Brax'
-addon.version = '2.2'
+addon.version = '2.3'
 addon.desc    = 'Simple low-level grinding bot: scan, select, pull, melee, WS, rest.'
 addon.link    = ''
 
@@ -24,6 +24,8 @@ local defaults = T{
     mp_stop     = 80,
     stand_delay = 2,                   -- seconds to wait after standing up before moving
     pull_wait   = 8,                   -- seconds to wait for the pull to take before retrying
+    pull_stay   = false,               -- modes 1/2: stay where we pulled from and let the mob come to us
+    pull_stay_max = 10,                -- ...but go to it if it hasn't arrived after this many seconds
     max_pulls   = 3,                   -- give up on a mob after this many failed pulls
     ws_on       = false,
     ws_cmd      = '/ws "Fast Blade" <t>',
@@ -151,7 +153,7 @@ local last_scan, last_tick, last_attack, last_ws = 0, 0, 0, 0
 --   hit_t, hit_d   when our last melee swing went off, and how far the mob was (that is our reach on it)
 --   hit_idx        which mob that swing was on
 --   face           next time we may nudge toward the mob to face it;  nudge = a nudge run is going
-local act = { until_t = 0, hit_t = 0, hit_d = nil, hit_idx = nil, face = 0, nudge = false }
+local act = { until_t = 0, hit_t = 0, hit_d = nil, hit_idx = nil, face = 0, nudge = false, wait_idx = nil, wait_t = 0, wait_d = 99, wait_move = 0 }
 local turn_t = 0         -- when we last started a short run just to turn toward a mob before pulling
 local TURN_HOLD = 0.8    -- keep that run going this long (seconds) so the turn can finish
 local stats = { kills = 0, secs = 0, last = nil }   -- session stats for the compact window
@@ -1740,6 +1742,7 @@ local function tick()
             set_target(tgt)
             cmd(cfg.pull_mode == 2 and '/ra <t>' or cfg.pull_cmd)
             pulls = pulls + 1
+            act.wait_idx, act.wait_t, act.wait_d, act.wait_move = (cfg.pull_stay and cfg.pull_mode ~= 3) and tgt or nil, now, 99, now
             set_state('pull')
         elseif hs.on() then
             stop_move(); tgt = nil; set_state('idle')   -- holding a spot: don't walk out to it
@@ -1750,6 +1753,7 @@ local function tick()
     elseif state == 'pull' then
         if claim == 'ours' or ent:GetStatus(tgt) == 1 then
             act.face = 0                          -- face it as soon as the fight starts
+            act.wait_t, act.wait_move, act.wait_d = now, now, 99   -- "Let it come to me" timers start now
             set_state('fight')
         elseif now - t_state > cfg.pull_wait then
             if pulls >= cfg.max_pulls then abandon() else set_state('approach') end
@@ -1773,6 +1777,17 @@ local function tick()
                 ret = { d = nil, t = now, fails = 0, good = 0, rung = 1 }
                 set_state('return')
                 return
+            end
+        end
+        -- Pulled from range with "Let it come to me": stay put until it arrives (or the wait runs out).
+        -- Big mobs stop further out, so also stop waiting once it has stopped getting closer.
+        if act.wait_idx then
+            if d < act.wait_d - 0.3 then act.wait_d, act.wait_move = d, now end
+            if act.wait_idx ~= tgt or d <= cfg.melee_range + 2 or now - act.wait_t >= cfg.pull_stay_max
+               or (now - act.wait_move > 2 and now - act.wait_t > 3) then
+                act.wait_idx = nil
+            else
+                hold = true
             end
         end
         local busy = now < act.until_t               -- casting / shooting / using an item: stand still
@@ -2068,6 +2083,11 @@ local function page_attack()
         if cfg.pull_mode == 1 then textbox('Pull command', 'pull_cmd') end
         if cfg.pull_mode ~= 3 then slider('Pull from (yalms)', 'pull_range', 5, 20) end
         if cfg.pull_mode == 2 then ammo_ui() end
+        if cfg.pull_mode ~= 3 then
+            check('Let it come to me', 'pull_stay')
+            note('After the pull, stay where you are and fight it when it arrives, instead of running out to meet it.')
+            if cfg.pull_stay then slider('Go to it after (seconds)', 'pull_stay_max', 3, 30) end
+        end
     end
 end
 
